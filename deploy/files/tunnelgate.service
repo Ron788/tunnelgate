@@ -1,0 +1,24 @@
+[Unit]
+Description=Tunnelgate panel
+After=network.target
+
+[Service]
+EnvironmentFile=/etc/tunnelgate/server.env
+WorkingDirectory=/opt/tunnelgate
+ExecStart=/usr/bin/python3 -m server.main
+Restart=on-failure
+RestartSec=3
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tunnelgate
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
