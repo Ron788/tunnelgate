@@ -1,0 +1,2 @@
+- После правок в .py-файлах запускай в корне проекта `ruff check --fix` и `ruff format`
+- Так же используй basedpyright и bash-language-server, которые должны быть доступны в harness

@@ -1,11 +1,11 @@
-from collections.abc import Generator
-from contextlib import contextmanager
 import logging
 import os
 import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -14,6 +14,7 @@ from .security import hash_token
 
 FIRST_PORT = 20000
 LAST_PORT = 60000
+logger = logging.getLogger(__name__)
 
 
 class PortPoolExhausted(Exception):
@@ -46,9 +47,7 @@ def _to_device(row: sqlite3.Row) -> Device:
 def _fetchone(
     connection: sqlite3.Connection, sql: str, parameters: tuple[object, ...] = ()
 ) -> sqlite3.Row | None:
-    return cast(
-        sqlite3.Row | None, connection.execute(sql, parameters).fetchone()
-    )
+    return cast(sqlite3.Row | None, connection.execute(sql, parameters).fetchone())
 
 
 def _fetchall(
@@ -164,7 +163,7 @@ class Store:
         try:
             self._write_authorized_keys(content)
         except OSError:
-            logging.exception("Could not restore authorized_keys after database error")
+            logger.exception("Could not restore authorized_keys after database error")
 
     # Sessions
 
@@ -172,9 +171,7 @@ class Store:
         token = secrets.token_urlsafe(32)
         now = int(time.time())
         with self.db() as connection:
-            _ = connection.execute(
-                "DELETE FROM sessions WHERE expires <= ?", (now,)
-            )
+            _ = connection.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
             _ = connection.execute(
                 "INSERT INTO sessions(token, expires, scope) VALUES(?,?,?)",
                 (hash_token(token), now + ttl, scope),
@@ -222,31 +219,26 @@ class Store:
         unavailable_ports: set[int],
     ) -> Device:
         device_id = secrets.token_hex(6)
-        with self._lock:
-            with self.db() as connection:
-                row = _fetchone(
-                    connection,
-                    "SELECT COALESCE(MAX(port), ?) FROM ("
-                    + "SELECT port FROM allocation "
-                    + "UNION ALL SELECT sshport AS port FROM devices)",
-                    (self.first_port - 2,),
-                )
-                last = (
-                    self.first_port - 2 if row is None else cast(int, row[0])
-                )
-                port = last + 2
-                while port in unavailable_ports or port + 1 in unavailable_ports:
-                    port += 2
-                if port > self.last_port:
-                    raise PortPoolExhausted()
-                _ = connection.execute(
-                    "INSERT INTO allocation(port) VALUES(?)", (port,)
-                )
-                _ = connection.execute(
-                    "INSERT INTO devices(id, name, token, expires, pubkey, "
-                    + "sshport, luciport) VALUES(?,?,?,?,NULL,?,?)",
-                    (device_id, name, token_hash, expires, port, port + 1),
-                )
+        with self._lock, self.db() as connection:
+            row = _fetchone(
+                connection,
+                "SELECT COALESCE(MAX(port), ?) FROM ("
+                + "SELECT port FROM allocation "
+                + "UNION ALL SELECT sshport AS port FROM devices)",
+                (self.first_port - 2,),
+            )
+            last = self.first_port - 2 if row is None else cast(int, row[0])
+            port = last + 2
+            while port in unavailable_ports or port + 1 in unavailable_ports:
+                port += 2
+            if port > self.last_port:
+                raise PortPoolExhausted()
+            _ = connection.execute("INSERT INTO allocation(port) VALUES(?)", (port,))
+            _ = connection.execute(
+                "INSERT INTO devices(id, name, token, expires, pubkey, "
+                + "sshport, luciport) VALUES(?,?,?,?,NULL,?,?)",
+                (device_id, name, token_hash, expires, port, port + 1),
+            )
         return Device(
             id=device_id,
             name=name,

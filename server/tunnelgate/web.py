@@ -6,12 +6,12 @@ import secrets
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import cast
+from typing import ClassVar, cast
 
 from . import pages
 from .app import App
 from .security import hash_token, normalize_public_key
-from .storage import PortPoolExhausted, Device
+from .storage import Device, PortPoolExhausted
 from .tunnels import active_ports, terminate_tunnels
 
 SESSION_TTL = 8 * 3600
@@ -22,6 +22,7 @@ MAX_JSON_BODY = 64 * 1024
 MAX_PROXY_BODY = 16 * 1024 * 1024
 UPSTREAM_TIMEOUT = 30
 REQUEST_TIMEOUT = 30
+logger = logging.getLogger(__name__)
 
 
 class PanelServer(ThreadingHTTPServer):
@@ -46,7 +47,7 @@ class HttpError(Exception):
 
 class PanelHandler(BaseHTTPRequestHandler):
     protocol_version: str = "HTTP/1.1"
-    timeout = REQUEST_TIMEOUT
+    timeout: ClassVar[float | None] = REQUEST_TIMEOUT
     server_version: str = "tunnelgate"
     sys_version: str = ""
     HOP_BY_HOP: frozenset[str] = frozenset(
@@ -72,7 +73,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         assert isinstance(server, PanelServer)
         return server.app
 
-    def log_message(self, format: str, *args: object) -> None:
+    def log_message(  # pyright: ignore[reportImplicitOverride]
+        self, format: str, *args: object
+    ) -> None:
         # Request lines contain registration tokens and grant URLs.
         pass
 
@@ -174,7 +177,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         except TimeoutError:
             self.fail(408, "Request timeout")
         except Exception:
-            logging.exception("Unhandled error while handling a request")
+            logger.exception("Unhandled error while handling a request")
             self.fail(500, "Внутренняя ошибка")
 
     def fail(self, status: int, message: str) -> None:
@@ -221,9 +224,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             allowed = True
         else:
             rid = self.luci_subdomain(name)
-            allowed = (
-                bool(rid) and self.app.store.get_device(rid) is not None
-            )
+            allowed = bool(rid) and self.app.store.get_device(rid) is not None
         return self.send(200 if allowed else 403, "", "text/plain; charset=utf-8")
 
     def panel(self, path: str) -> None:
@@ -231,9 +232,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self.enroll()
         if path == "/login" and self.command == "POST":
             return self.login()
-        if not self.app.store.session_valid(
-            self.cookie("tg_session"), "admin"
-        ):
+        if not self.app.store.session_valid(self.cookie("tg_session"), "admin"):
             if self.command == "POST":
                 return self.redirect("/")
             return self.send(200, pages.login_page())
@@ -261,7 +260,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             token = self.app.store.issue_session("admin", SESSION_TTL)
             return self.redirect(
                 "/",
-                "tg_session=%s; Secure; HttpOnly; SameSite=Strict; Path=/" % token,
+                f"tg_session={token}; Secure; HttpOnly; SameSite=Strict; Path=/",
             )
         time.sleep(1)
         return self.send(403, pages.message_page("Неверный ключ"))
@@ -299,14 +298,11 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self.send(404, "Not found")
         grant = self.app.store.issue_session(rid, GRANT_TTL)
         return self.redirect(
-            "https://%s.luci.%s/_grant?token=%s"
-            % (rid, self.app.settings.domain, grant)
+            f"https://{rid}.luci.{self.app.settings.domain}/_grant?token={grant}"
         )
 
     def dashboard(self) -> None:
-        body = pages.dashboard_page(
-            self.app.store.list_devices(), active_ports()
-        )
+        body = pages.dashboard_page(self.app.store.list_devices(), active_ports())
         return self.send(200, body)
 
     def enroll(self) -> None:
@@ -344,15 +340,13 @@ class PanelHandler(BaseHTTPRequestHandler):
             token = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
             if not self.app.store.consume_session(token, rid):
                 return self.send(403, "Invalid grant")
-            cookie = (
-                "tg_luci=%s; Secure; HttpOnly; SameSite=Strict; Path=/"
-                % self.app.store.issue_session(rid, SESSION_TTL)
-            )
+            session = self.app.store.issue_session(rid, SESSION_TTL)
+            cookie = f"tg_luci={session}; Secure; HttpOnly; SameSite=Strict; Path=/"
             return self.redirect("/", cookie)
         if not self.app.store.session_valid(self.cookie("tg_luci"), rid):
             return self.send(403, "Откройте LuCI через панель управления")
         if self.command == "POST" and self.headers.get("Origin") != (
-            "https://%s.luci.%s" % (rid, self.app.settings.domain)
+            f"https://{rid}.luci.{self.app.settings.domain}"
         ):
             return self.send(403, "Invalid origin")
         return self.proxy(device)
@@ -372,7 +366,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             ):
                 continue
             headers[name] = value
-        headers["Host"] = "%s.luci.%s" % (device.id, settings.domain)
+        headers["Host"] = f"{device.id}.luci.{settings.domain}"
         cookies = [
             part.strip()
             for part in self.headers.get("Cookie", "").split(";")
@@ -385,9 +379,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             "127.0.0.1", device.luciport, timeout=UPSTREAM_TIMEOUT
         )
         try:
-            connection.request(
-                self.command, self.path, body if body else None, headers
-            )
+            connection.request(self.command, self.path, body if body else None, headers)
             response = connection.getresponse()
             self.relay(response)
         except (OSError, http.client.HTTPException) as exc:
@@ -432,7 +424,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             if not chunk:
                 break
             if chunked:
-                _ = self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
+                _ = self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
                 _ = self.wfile.write(chunk)
                 _ = self.wfile.write(b"\r\n")
             else:

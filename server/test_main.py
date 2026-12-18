@@ -22,28 +22,28 @@ PROJECT_ROOT = SERVER_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from server.tunnelgate.app import App, create_app  # noqa: E402
-from server.tunnelgate.config import Settings  # noqa: E402
-from server.tunnelgate.storage import (  # noqa: E402
+from server.tunnelgate.app import App, create_app
+from server.tunnelgate.config import Settings
+from server.tunnelgate.storage import (
     Device,
     PortPoolExhausted,
     Store,
 )
-from server.tunnelgate.tlsgate import (  # noqa: E402
+from server.tunnelgate.tlsgate import (
     GateServer,
     domain_allowed,
     load_instances,
 )
-from server.tunnelgate.tunnels import (  # noqa: E402
+from server.tunnelgate.tunnels import (
     listening_inodes,
     terminate_tunnels,
 )
-from server.tunnelgate.web import PanelHandler, PanelServer  # noqa: E402
+from server.tunnelgate.web import PanelHandler, PanelServer
 
 
 class FakeLuCI(BaseHTTPRequestHandler):
     protocol_version: str = "HTTP/1.1"
-    requests: list[tuple[str, str, dict[str, str], bytes]] = []
+    requests: ClassVar[list[tuple[str, str, dict[str, str], bytes]]] = []
 
     def _record(self, body: bytes = b"") -> None:
         self.requests.append(
@@ -63,7 +63,7 @@ class FakeLuCI(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             for part in (b"one", b"two"):
-                _ = self.wfile.write(("%X\r\n" % len(part)).encode("ascii"))
+                _ = self.wfile.write(f"{len(part):X}\r\n".encode("ascii"))
                 _ = self.wfile.write(part + b"\r\n")
             _ = self.wfile.write(b"0\r\n\r\n")
             return
@@ -86,7 +86,9 @@ class FakeLuCI(BaseHTTPRequestHandler):
         self.end_headers()
         _ = self.wfile.write(reply)
 
-    def log_message(self, format: str, *args: object) -> None:
+    def log_message(  # pyright: ignore[reportImplicitOverride]
+        self, format: str, *args: object
+    ) -> None:
         pass
 
 
@@ -103,7 +105,7 @@ class PanelIntegration(unittest.TestCase):
     thread: threading.Thread  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @classmethod
-    def setUpClass(cls) -> None:
+    def setUpClass(cls) -> None:  # pyright: ignore[reportImplicitOverride]
         cls.keydir = tempfile.TemporaryDirectory()
         _ = subprocess.run(
             [
@@ -126,13 +128,13 @@ class PanelIntegration(unittest.TestCase):
         cls.upstream_thread.start()
 
     @classmethod
-    def tearDownClass(cls) -> None:
+    def tearDownClass(cls) -> None:  # pyright: ignore[reportImplicitOverride]
         cls.upstream.shutdown()
         cls.upstream.server_close()
         cls.upstream_thread.join()
         cls.keydir.cleanup()
 
-    def setUp(self) -> None:
+    def setUp(self) -> None:  # pyright: ignore[reportImplicitOverride]
         FakeLuCI.requests.clear()
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
@@ -206,9 +208,7 @@ class PanelIntegration(unittest.TestCase):
                 "/add", "POST", urllib.parse.urlencode({"name": name}), cookie
             )
         self.assertEqual(status, 200)
-        match = re.search(
-            r"sh install.sh .*?&#x27;([A-Za-z0-9_-]+)&#x27;", body
-        )
+        match = re.search(r"sh install.sh .*?&#x27;([A-Za-z0-9_-]+)&#x27;", body)
         if match is None:
             raise AssertionError("enrollment token not found in panel response")
         token = match.group(1)
@@ -216,8 +216,7 @@ class PanelIntegration(unittest.TestCase):
             row = cast(
                 sqlite3.Row | None,
                 connection.execute(
-                    "SELECT * FROM devices "
-                    + "ORDER BY rowid DESC LIMIT 1"
+                    "SELECT * FROM devices " + "ORDER BY rowid DESC LIMIT 1"
                 ).fetchone(),
             )
         if row is None:
@@ -233,9 +232,7 @@ class PanelIntegration(unittest.TestCase):
         )
         return token, device
 
-    def enroll(
-        self, token: str, public_key: str | None = None
-    ) -> tuple[int, str]:
+    def enroll(self, token: str, public_key: str | None = None) -> tuple[int, str]:
         payload = json.dumps(
             {"token": token, "public_key": public_key or self.public_key}
         )
@@ -247,9 +244,7 @@ class PanelIntegration(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Ключ администратора", body)
         self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(
-            headers["Referrer-Policy"], "strict-origin-when-cross-origin"
-        )
+        self.assertEqual(headers["Referrer-Policy"], "strict-origin-when-cross-origin")
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(self.app.store.db_path.stat().st_mode & 0o777, 0o600)
         status, _, body = self.request("/healthz")
@@ -300,18 +295,10 @@ class PanelIntegration(unittest.TestCase):
         host = rid + ".luci." + domain
 
         self.assertEqual(self.request("/", host=host)[0], 403)
-        self.assertEqual(
-            self.request("/tls-allow?domain=" + domain)[0], 200
-        )
-        self.assertEqual(
-            self.request("/tls-allow?domain=" + host)[0], 200
-        )
-        self.assertEqual(
-            self.request("/tls-allow?domain=other.luci." + domain)[0], 403
-        )
-        self.assertEqual(
-            self.request("/tls-allow?domain=other.example")[0], 403
-        )
+        self.assertEqual(self.request("/tls-allow?domain=" + domain)[0], 200)
+        self.assertEqual(self.request("/tls-allow?domain=" + host)[0], 200)
+        self.assertEqual(self.request("/tls-allow?domain=other.luci." + domain)[0], 403)
+        self.assertEqual(self.request("/tls-allow?domain=other.example")[0], 403)
 
         status, body = self.enroll(token)
         self.assertEqual(status, 200)
@@ -327,18 +314,12 @@ class PanelIntegration(unittest.TestCase):
         keys = (Path(self.tempdir.name) / "authorized_keys").read_text()
         expected_key = " ".join(self.public_key.split()[:2])
         self.assertTrue(keys.endswith(expected_key + "\n"))
-        self.assertIn(
-            'permitlisten="127.0.0.1:%d"' % device.sshport, keys
-        )
-        self.assertIn(
-            'permitlisten="127.0.0.1:%d"' % device.luciport, keys
-        )
+        self.assertIn(f'permitlisten="127.0.0.1:{device.sshport}"', keys)
+        self.assertIn(f'permitlisten="127.0.0.1:{device.luciport}"', keys)
         self.assertEqual(self.enroll(token)[0], 403)
 
         other_token, other = self.add_device(cookie, "Other")
-        self.assertEqual(
-            self.enroll(other_token, public_key="ssh-rsa AAAA")[0], 400
-        )
+        self.assertEqual(self.enroll(other_token, public_key="ssh-rsa AAAA")[0], 400)
         self.assertEqual(self.enroll(other_token, public_key="garbage")[0], 400)
         with self.app.store.db() as connection:
             _ = connection.execute(
@@ -375,9 +356,7 @@ class PanelIntegration(unittest.TestCase):
         self.assertEqual(upstream_request[2]["host"], host)
         self.assertEqual(upstream_request[2]["cookie"], "sysauth=browser")
 
-        status, _, body = self.request(
-            "/chunked", host=host, cookie=luci_cookie
-        )
+        status, _, body = self.request("/chunked", host=host, cookie=luci_cookie)
         self.assertEqual((status, body), (200, "onetwo"))
 
         FakeLuCI.requests.clear()
@@ -457,9 +436,7 @@ class PanelIntegration(unittest.TestCase):
 
     def test_port_allocation_skips_listeners_and_status_needs_both(self) -> None:
         cookie = self.login()
-        _, device = self.add_device(
-            cookie, unavailable_ports={20000, 20003}
-        )
+        _, device = self.add_device(cookie, unavailable_ports={20000, 20003})
         self.assertEqual(device.sshport, 20004)
         self.assertEqual(device.luciport, 20005)
         with mock.patch(
@@ -475,14 +452,10 @@ class PanelIntegration(unittest.TestCase):
             store = Store(Path(directory), 30000, 30002)
             first = store.create_device("First", "one", 0, set())
             second = store.create_device("Second", "two", 0, set())
-            self.assertEqual(
-                (first.sshport, first.luciport), (30000, 30001)
-            )
-            self.assertEqual(
-                (second.sshport, second.luciport), (30002, 30003)
-            )
+            self.assertEqual((first.sshport, first.luciport), (30000, 30001))
+            self.assertEqual((second.sshport, second.luciport), (30002, 30003))
             with self.assertRaises(PortPoolExhausted):
-                store.create_device("Third", "three", 0, set())
+                _ = store.create_device("Third", "three", 0, set())
 
     def test_settings_read_tunnel_port_range(self) -> None:
         with mock.patch.dict(
@@ -496,16 +469,18 @@ class PanelIntegration(unittest.TestCase):
             settings = Settings.from_env()
         self.assertEqual(settings.tunnel_port_first, 10000)
         self.assertEqual(settings.tunnel_port_last, 19999)
-        with mock.patch.dict(
-            os.environ,
-            {
-                "TUNNEL_PORT_FIRST": "20000",
-                "TUNNEL_PORT_LAST": "10000",
-            },
-            clear=False,
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "TUNNEL_PORT_FIRST": "20000",
+                    "TUNNEL_PORT_LAST": "10000",
+                },
+                clear=False,
+            ),
+            self.assertRaises(ValueError),
         ):
-            with self.assertRaises(ValueError):
-                Settings.from_env()
+            _ = Settings.from_env()
 
     def test_tls_gate_validates_against_matching_panel(self) -> None:
         cookie = self.login()
@@ -514,20 +489,15 @@ class PanelIntegration(unittest.TestCase):
         registry = Path(self.tempdir.name) / "instances"
         registry.mkdir()
         _ = (registry / "tunnelgate.env").write_text(
-            "DOMAIN=%s\nPORT=%d\n"
-            % (self.settings.domain, self.server.server_port),
+            f"DOMAIN={self.settings.domain}\nPORT={self.server.server_port}\n",
             encoding="utf-8",
         )
         instances = load_instances(registry)
         self.assertEqual(len(instances), 1)
         self.assertEqual(instances[0].domain, self.settings.domain)
-        self.assertTrue(
-            domain_allowed(self.settings.domain, registry)
-        )
+        self.assertTrue(domain_allowed(self.settings.domain, registry))
         self.assertTrue(domain_allowed(host, registry))
-        self.assertFalse(
-            domain_allowed("other.luci." + self.settings.domain, registry)
-        )
+        self.assertFalse(domain_allowed("other.luci." + self.settings.domain, registry))
         self.assertFalse(domain_allowed("other.example", registry))
 
         gate = GateServer(("127.0.0.1", 0), registry)
@@ -595,7 +565,7 @@ class PanelIntegration(unittest.TestCase):
         status, _, _ = self.request(
             "/delete",
             "POST",
-                urllib.parse.urlencode({"id": device.id}),
+            urllib.parse.urlencode({"id": device.id}),
             cookie,
         )
         self.assertEqual(status, 200)
@@ -603,14 +573,14 @@ class PanelIntegration(unittest.TestCase):
         self.assertEqual(keys_path.read_text(), "")
 
     def test_empty_admin_key_fails_closed(self) -> None:
-        (Path(self.tempdir.name) / "admin-key").write_text("")
+        _ = (Path(self.tempdir.name) / "admin-key").write_text("")
         with self.assertRaisesRegex(RuntimeError, "Admin key file is empty"):
-            create_app(self.settings)
+            _ = create_app(self.settings)
 
     def test_expect_continue_still_returns_final_error(self) -> None:
         request = (
             "POST /api/enroll HTTP/1.1\r\n"
-            + "Host: %s\r\n" % self.settings.domain
+            + f"Host: {self.settings.domain}\r\n"
             + "Expect: 100-continue\r\n"
             + "Content-Length: 65537\r\n\r\n"
         ).encode("ascii")
@@ -618,7 +588,7 @@ class PanelIntegration(unittest.TestCase):
             ("127.0.0.1", self.server.server_port), timeout=5
         ) as client:
             client.sendall(request)
-            chunks = []
+            chunks: list[bytes] = []
             while chunk := client.recv(65536):
                 chunks.append(chunk)
         response = b"".join(chunks).decode("iso-8859-1")
@@ -628,17 +598,19 @@ class PanelIntegration(unittest.TestCase):
     def test_incomplete_request_body_times_out(self) -> None:
         request = (
             "POST /login HTTP/1.1\r\n"
-            + "Host: %s\r\n" % self.settings.domain
+            + f"Host: {self.settings.domain}\r\n"
             + "Content-Length: 10\r\n\r\n"
         ).encode("ascii")
-        with mock.patch.object(PanelHandler, "timeout", 0.05):
-            with socket.create_connection(
+        with (
+            mock.patch.object(PanelHandler, "timeout", 0.05),
+            socket.create_connection(
                 ("127.0.0.1", self.server.server_port), timeout=5
-            ) as client:
-                client.sendall(request + b"a")
-                chunks = []
-                while chunk := client.recv(65536):
-                    chunks.append(chunk)
+            ) as client,
+        ):
+            client.sendall(request + b"a")
+            chunks: list[bytes] = []
+            while chunk := client.recv(65536):
+                chunks.append(chunk)
         response = b"".join(chunks).decode("iso-8859-1")
         self.assertTrue(response.startswith("HTTP/1.1 408 "))
 

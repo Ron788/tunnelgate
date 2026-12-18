@@ -8,12 +8,13 @@ the matching panel over loopback.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import http.client
 import re
 import urllib.parse
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 GATE_PORT = 8099
 REGISTRY_DIR = Path("/etc/tunnelgate-instances")
@@ -77,9 +78,7 @@ def panel_allows(instance: Instance, domain: str) -> bool:
         connection.close()
 
 
-def domain_allowed(
-    domain: str, registry_dir: Path = REGISTRY_DIR
-) -> bool:
+def domain_allowed(domain: str, registry_dir: Path = REGISTRY_DIR) -> bool:
     name = domain.strip().lower().rstrip(".")
     if not name:
         return False
@@ -106,7 +105,8 @@ class GateHandler(BaseHTTPRequestHandler):
     protocol_version: str = "HTTP/1.1"
     server_version: str = "tunnelgate-tlsgate"
     sys_version: str = ""
-    timeout = 10
+    timeout: ClassVar[float | None] = 10
+    close_connection: bool = False
 
     @property
     def gate(self) -> GateServer:
@@ -114,7 +114,9 @@ class GateHandler(BaseHTTPRequestHandler):
         assert isinstance(server, GateServer)
         return server
 
-    def log_message(self, format: str, *args: object) -> None:
+    def log_message(  # pyright: ignore[reportImplicitOverride]
+        self, format: str, *args: object
+    ) -> None:
         pass
 
     def send_text(self, status: int, body: str = "") -> None:
@@ -134,9 +136,7 @@ class GateHandler(BaseHTTPRequestHandler):
             return self.send_text(200, "ok")
         if parsed.path != "/tls-allow":
             return self.send_text(404)
-        domain = (
-            urllib.parse.parse_qs(parsed.query).get("domain", [""])[0]
-        )
+        domain = urllib.parse.parse_qs(parsed.query).get("domain", [""])[0]
         allowed = domain_allowed(domain, self.gate.registry_dir)
         return self.send_text(200 if allowed else 403)
 
@@ -144,8 +144,7 @@ class GateHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = GateServer(("127.0.0.1", GATE_PORT), REGISTRY_DIR)
     print(
-        "TLS gate listening on 127.0.0.1:%d, registry %s"
-        % (GATE_PORT, REGISTRY_DIR),
+        f"TLS gate listening on 127.0.0.1:{GATE_PORT}, registry {REGISTRY_DIR}",
         flush=True,
     )
     server.serve_forever()

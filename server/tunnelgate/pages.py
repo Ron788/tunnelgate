@@ -28,20 +28,17 @@ def login_page() -> str:
 
 
 def message_page(message: str) -> str:
-    return layout("<p>%s</p>" % escape(message))
+    return layout(f"<p>{escape(message)}</p>")
 
 
 def enrolled_page(public_url: str, token: str) -> str:
-    command = "cd /tmp/tunnelgate\nsh install.sh '%s' '%s'" % (
-        public_url,
-        token,
-    )
+    command = f"cd /tmp/tunnelgate\nsh install.sh '{public_url}' '{token}'"
     return layout(
         (
             "<h2>Устройство создано</h2>"
             + "<p>Токен регистрации действует час. Скопируйте папку client/ "
             + "на устройство в /tmp/tunnelgate и выполните:</p>"
-            + "<pre>%s</pre><a href=\"/\">К списку</a>"
+            + '<pre>%s</pre><a href="/">К списку</a>'
         )
         % escape(command)
     )
@@ -76,9 +73,7 @@ def dashboard_page(devices: list[Device], active_ports: set[int]) -> str:
                 rid,
             )
         )
-    cards.append(
-        '<form method="post" action="/logout"><button>Выйти</button></form>'
-    )
+    cards.append('<form method="post" action="/logout"><button>Выйти</button></form>')
     return layout("".join(cards))
 
 

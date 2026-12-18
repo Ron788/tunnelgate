@@ -28,10 +28,7 @@ def listening_sockets() -> list[tuple[int, str]]:
 def listening_inodes(ports: Iterable[int]) -> set[str]:
     """Inode numbers of TCP sockets listening on the given local ports."""
     wanted = set(ports)
-    return {
-        inode for port, inode in listening_sockets()
-        if port in wanted
-    }
+    return {inode for port, inode in listening_sockets() if port in wanted}
 
 
 def active_ports() -> set[int]:
@@ -43,7 +40,7 @@ def terminate_tunnels(ports: Iterable[int]) -> None:
     inodes = listening_inodes(ports)
     if not inodes:
         return
-    targets = {"socket:[%s]" % inode for inode in inodes}
+    targets = {f"socket:[{inode}]" for inode in inodes}
     own_pid = os.getpid()
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit() or int(entry.name) == own_pid:

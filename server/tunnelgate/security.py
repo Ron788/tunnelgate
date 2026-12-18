@@ -43,5 +43,5 @@ def load_admin_key(data_dir: Path) -> str:
     os.chmod(path, 0o600)
     key = path.read_text(encoding="utf-8").strip()
     if not key:
-        raise RuntimeError("Admin key file is empty: %s" % path)
+        raise RuntimeError(f"Admin key file is empty: {path}")
     return key
