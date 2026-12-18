@@ -237,7 +237,9 @@ class PanelIntegration(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Ключ администратора", body)
         self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(
+            headers["Referrer-Policy"], "strict-origin-when-cross-origin"
+        )
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(self.app.store.db_path.stat().st_mode & 0o777, 0o600)
         status, _, body = self.request("/healthz")

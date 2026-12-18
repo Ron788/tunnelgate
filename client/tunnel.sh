@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reverse SSH tunnel to the Tunnelgate server.
+# Reverse SSH tunnel to the Tunnelgate server via the stock dropbear client.
 set -eu
 
 . /etc/tunnelgate/config
@@ -9,16 +9,13 @@ set -eu
     exit 1
 }
 
-exec "$SSH_BIN" -NT -F /dev/null \
+# dbclient from OpenWrt 25.12 understands these -o options. It has no
+# ConnectTimeout: procd respawns the service until the server answers.
+exec "$SSH_BIN" -N -T \
     -i /etc/tunnelgate/id_ed25519 \
     -o BatchMode=yes \
-    -o IdentitiesOnly=yes \
-    -o PreferredAuthentications=publickey \
     -o StrictHostKeyChecking=yes \
-    -o UserKnownHostsFile=/etc/tunnelgate/known_hosts \
     -o ServerAliveInterval=20 \
-    -o ServerAliveCountMax=3 \
-    -o ConnectTimeout=15 \
     -o ExitOnForwardFailure=yes \
     -R "127.0.0.1:$REMOTE_SSH_PORT:127.0.0.1:22" \
     -R "127.0.0.1:$REMOTE_LUCI_PORT:127.0.0.1:80" \

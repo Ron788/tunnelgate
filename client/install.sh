@@ -1,5 +1,7 @@
 #!/bin/sh
-# Enroll an OpenWrt device with Tunnelgate and install the tunnel service.
+# Enroll an OpenWrt 25.12+ device with Tunnelgate and install the tunnel
+# service. The tunnel runs on the stock dropbear client (dbclient); no
+# OpenSSH packages are needed.
 set -eu
 
 die() {
@@ -42,73 +44,86 @@ install_service_files() {
 
 finish_installation() {
     /etc/init.d/tunnelgate enable
-    /etc/init.d/tunnelgate restart
+    # "restart" on a service unknown to procd prints
+    # "Command failed: ubus call service delete ... (Not found)" while
+    # still succeeding; start cleanly on the first run instead.
+    if ubus call service list '{ "name": "tunnelgate" }' 2>/dev/null | \
+        grep -q '"tunnelgate"'; then
+        /etc/init.d/tunnelgate restart
+    else
+        /etc/init.d/tunnelgate start
+    fi
     rm -f "$ENROLLMENT_CACHE"
     echo "Installed. Check logread -e tunnelgate"
 }
 
+# Devices enrolled by the previous OpenSSH-based installer keep their
+# known_hosts inside /etc/tunnelgate; dbclient reads only
+# /root/.ssh/known_hosts, so move the entry once.
+migrate_known_hosts() {
+    [ -f /etc/tunnelgate/known_hosts ] || return 0
+    [ -s /root/.ssh/known_hosts ] && return 0
+    mkdir -p /root/.ssh
+    chmod 700 /root/.ssh
+    cp /etc/tunnelgate/known_hosts /root/.ssh/known_hosts
+    chmod 600 /root/.ssh/known_hosts
+}
+
 if [ -e /etc/tunnelgate/config ]; then
-    [ -s /etc/tunnelgate/config ] && \
-        [ -s /etc/tunnelgate/id_ed25519 ] && \
-        [ -s /etc/tunnelgate/known_hosts ] || \
+    [ -s /etc/tunnelgate/config ] && [ -s /etc/tunnelgate/id_ed25519 ] || \
         die "Incomplete installation; remove /etc/tunnelgate and retry"
     echo "Already enrolled; skipping enrollment and restarting the service."
     install_service_files
+    migrate_known_hosts
+    [ -s /root/.ssh/known_hosts ] || \
+        die "No pinned host key; remove /etc/tunnelgate and retry"
     finish_installation
     exit 0
 fi
 
 install_packages() {
-    if command -v apk >/dev/null 2>&1; then
-        echo "Installing packages with apk..."
-        apk update
-        # OpenWrt 25.12+: ssh-keygen is a separate package and both packages
-        # provide dropbear alternatives.
-        apk add openssh-client openssh-keygen curl ca-bundle jshn
-    elif command -v opkg >/dev/null 2>&1; then
-        echo "Installing packages with opkg..."
-        opkg update
-        opkg install openssh-client curl ca-bundle jshn
-        # Some layouts include ssh-keygen in openssh-client instead.
-        opkg install openssh-keygen >/dev/null 2>&1 || true
-    else
-        die "Neither apk nor opkg is available"
+    command -v apk >/dev/null 2>&1 || \
+        die "apk not found; OpenWrt 25.12+ is required"
+    if command -v curl >/dev/null 2>&1 && [ -f /usr/share/libubox/jshn.sh ] && \
+        [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+        echo "curl, ca-bundle and jshn are already installed."
+        return 0
     fi
-}
-
-find_openssh() {
-    for candidate in /usr/libexec/ssh-openssh /usr/bin/ssh; do
-        if [ -x "$candidate" ] && "$candidate" -V 2>&1 | grep -q OpenSSH; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
+    echo "Installing packages with apk..."
+    apk update
+    apk add curl ca-bundle jshn
 }
 
 install_packages
 [ -f /usr/share/libubox/jshn.sh ] || die "jshn is not installed"
 
-SSH_BIN=$(find_openssh) || die "OpenSSH client is not installed"
+SSH_BIN=$(command -v dbclient) || die "dbclient (dropbear) is not installed"
 case "$SSH_BIN" in
     *[!A-Za-z0-9._/-]*) die "Unexpected SSH client path" ;;
 esac
-if [ -x /usr/libexec/ssh-keygen-openssh ]; then
-    SSH_KEYGEN=/usr/libexec/ssh-keygen-openssh
-elif command -v ssh-keygen >/dev/null 2>&1; then
-    SSH_KEYGEN=ssh-keygen
-else
-    die "ssh-keygen is not installed"
-fi
+# dbclient silently ignores unknown -o options. Without ExitOnForwardFailure
+# it would keep a session alive even when the remote forwards failed, so
+# refuse a dropbear older than the one shipped with OpenWrt 25.12 instead of
+# guessing whether the raised tunnel actually works.
+"$SSH_BIN" -o help 2>&1 | grep -q ExitOnForwardFailure || \
+    die "dbclient lacks ExitOnForwardFailure; OpenWrt 25.12+ is required"
+
+SSH_KEYGEN=$(command -v dropbearkey) || die "dropbearkey is not installed"
+case "$SSH_KEYGEN" in
+    *[!A-Za-z0-9._/-]*) die "Unexpected key generator path" ;;
+esac
 
 umask 077
 mkdir -p /etc/tunnelgate
 chmod 700 /etc/tunnelgate
 
 KEY=/etc/tunnelgate/id_ed25519
-[ -f "$KEY" ] || "$SSH_KEYGEN" -t ed25519 -N "" -f "$KEY"
-[ -f "$KEY.pub" ] || "$SSH_KEYGEN" -y -f "$KEY" > "$KEY.pub"
-PUB=$(cat "$KEY.pub")
+# dropbearkey has no passphrase option, so the key stays unencrypted;
+# directory permissions keep it private.
+[ -f "$KEY" ] || "$SSH_KEYGEN" -t ed25519 -f "$KEY" >/dev/null
+# dropbearkey prints a header and a fingerprint around the key line;
+# extract only the public key itself.
+PUB=$("$SSH_KEYGEN" -y -f "$KEY" 2>/dev/null | grep '^ssh-ed25519 ' || true)
 case "$PUB" in
     ssh-ed25519\ *) ;;
     *) die "Unexpected public key format; remove /etc/tunnelgate and retry" ;;
@@ -168,13 +183,27 @@ if [ ! -s "$ENROLLMENT_CACHE" ]; then
     mv -f "$ENROLLMENT_CACHE.tmp" "$ENROLLMENT_CACHE"
 fi
 
+# dbclient supports neither UserKnownHostsFile nor any other way to point it
+# at a service-specific file, so the pinned host key lives in
+# /root/.ssh/known_hosts.
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
+KNOWN=/root/.ssh/known_hosts
 if [ "$PORT" = 22 ]; then
-    printf '%s %s\n' "$HOST" "$HOST_KEY" > /etc/tunnelgate/known_hosts.tmp
+    HOST_TAG=$HOST
 else
-    printf '[%s]:%s %s\n' "$HOST" "$PORT" "$HOST_KEY" > /etc/tunnelgate/known_hosts.tmp
+    HOST_TAG="[$HOST]:$PORT"
 fi
-chmod 600 /etc/tunnelgate/known_hosts.tmp
-mv -f /etc/tunnelgate/known_hosts.tmp /etc/tunnelgate/known_hosts
+# Drop a stale entry for this host:port first: a re-enrollment after a
+# server reinstall must replace the old key instead of conflicting with it.
+if [ -f "$KNOWN" ]; then
+    awk -v pre="$HOST_TAG" '$1 != pre' "$KNOWN" > "$KNOWN.tmp"
+else
+    : > "$KNOWN.tmp"
+fi
+printf '%s\n' "$HOST_TAG $HOST_KEY" >> "$KNOWN.tmp"
+chmod 600 "$KNOWN.tmp"
+mv -f "$KNOWN.tmp" "$KNOWN"
 
 install_service_files
 
