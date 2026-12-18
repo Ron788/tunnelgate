@@ -1,11 +1,14 @@
 {
     on_demand_tls {
-        ask http://127.0.0.1:8080/tls-allow
+        ask http://127.0.0.1:8099/tls-allow
     }
 }
 https:// {
     tls {
         on_demand
     }
-    reverse_proxy 127.0.0.1:8080
+    import /etc/tunnelgate-instances/*.caddy
+    handle {
+        respond 404
+    }
 }

@@ -1,16 +1,16 @@
 [Unit]
-Description=Tunnelgate panel
+Description=Tunnelgate panel (@INSTANCE@)
 After=network.target
 
 [Service]
-EnvironmentFile=/etc/tunnelgate/server.env
-WorkingDirectory=/opt/tunnelgate
+EnvironmentFile=@ETC_DIR@/server.env
+WorkingDirectory=@INSTALL_DIR@
 ExecStart=/usr/bin/python3 -m server.main
 Restart=on-failure
 RestartSec=3
 UMask=0077
 ProtectSystem=strict
-ReadWritePaths=/var/lib/tunnelgate
+ReadWritePaths=@DATA_DIR@
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

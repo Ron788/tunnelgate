@@ -1,0 +1,16 @@
+[Unit]
+Description=Tunnelgate reverse SSH (@INSTANCE@)
+After=network.target @INSTANCE@.service
+Wants=@INSTANCE@.service
+
+[Service]
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/sbin/sshd -t -f @ETC_DIR@/sshd_config
+ExecStart=/usr/sbin/sshd -D -e -f @ETC_DIR@/sshd_config
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

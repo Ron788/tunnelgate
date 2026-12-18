@@ -63,12 +63,23 @@ class Store:
     data_dir: Path
     db_path: Path
     authorized_keys_path: Path
+    first_port: int
+    last_port: int
     _lock: threading.Lock
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        first_port: int = FIRST_PORT,
+        last_port: int = LAST_PORT,
+    ) -> None:
+        if not 1024 <= first_port <= last_port <= 65534:
+            raise ValueError("Invalid tunnel port range")
         self.data_dir = data_dir
         self.db_path = data_dir / "state.db"
         self.authorized_keys_path = data_dir / "authorized_keys"
+        self.first_port = first_port
+        self.last_port = last_port
         self._lock = threading.Lock()
         self._init_schema()
         self.db_path.chmod(0o600)
@@ -218,13 +229,15 @@ class Store:
                     "SELECT COALESCE(MAX(port), ?) FROM ("
                     + "SELECT port FROM allocation "
                     + "UNION ALL SELECT sshport AS port FROM devices)",
-                    (FIRST_PORT - 2,),
+                    (self.first_port - 2,),
                 )
-                last = FIRST_PORT - 2 if row is None else cast(int, row[0])
+                last = (
+                    self.first_port - 2 if row is None else cast(int, row[0])
+                )
                 port = last + 2
                 while port in unavailable_ports or port + 1 in unavailable_ports:
                     port += 2
-                if port > LAST_PORT:
+                if port > self.last_port:
                     raise PortPoolExhausted()
                 _ = connection.execute(
                     "INSERT INTO allocation(port) VALUES(?)", (port,)

@@ -15,10 +15,14 @@ class App:
 
 def create_app(settings: Settings) -> App:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    # 711: sshd checks authorized_keys as tg-tunnel and must be able to
-    # traverse the directory, while the files inside stay private to root.
+    # 711: sshd checks authorized_keys as the tunnel user and must be able
+    # to traverse the directory, while the files inside stay private to root.
     os.chmod(settings.data_dir, 0o711)
-    store = Store(settings.data_dir)
+    store = Store(
+        settings.data_dir,
+        settings.tunnel_port_first,
+        settings.tunnel_port_last,
+    )
     return App(
         settings=settings,
         store=store,

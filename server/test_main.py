@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -23,7 +24,16 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from server.tunnelgate.app import App, create_app  # noqa: E402
 from server.tunnelgate.config import Settings  # noqa: E402
-from server.tunnelgate.storage import Device  # noqa: E402
+from server.tunnelgate.storage import (  # noqa: E402
+    Device,
+    PortPoolExhausted,
+    Store,
+)
+from server.tunnelgate.tlsgate import (  # noqa: E402
+    GateServer,
+    domain_allowed,
+    load_instances,
+)
 from server.tunnelgate.tunnels import (  # noqa: E402
     listening_inodes,
     terminate_tunnels,
@@ -459,6 +469,91 @@ class PanelIntegration(unittest.TestCase):
             body = self.request("/", cookie=cookie)[2]
         self.assertIn("Недоступен", body)
         self.assertNotIn("Подключён", body)
+
+    def test_custom_tunnel_port_range(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory), 30000, 30002)
+            first = store.create_device("First", "one", 0, set())
+            second = store.create_device("Second", "two", 0, set())
+            self.assertEqual(
+                (first.sshport, first.luciport), (30000, 30001)
+            )
+            self.assertEqual(
+                (second.sshport, second.luciport), (30002, 30003)
+            )
+            with self.assertRaises(PortPoolExhausted):
+                store.create_device("Third", "three", 0, set())
+
+    def test_settings_read_tunnel_port_range(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TUNNEL_PORT_FIRST": "10000",
+                "TUNNEL_PORT_LAST": "19999",
+            },
+            clear=False,
+        ):
+            settings = Settings.from_env()
+        self.assertEqual(settings.tunnel_port_first, 10000)
+        self.assertEqual(settings.tunnel_port_last, 19999)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TUNNEL_PORT_FIRST": "20000",
+                "TUNNEL_PORT_LAST": "10000",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
+
+    def test_tls_gate_validates_against_matching_panel(self) -> None:
+        cookie = self.login()
+        _, device = self.add_device(cookie)
+        host = device.id + ".luci." + self.settings.domain
+        registry = Path(self.tempdir.name) / "instances"
+        registry.mkdir()
+        _ = (registry / "tunnelgate.env").write_text(
+            "DOMAIN=%s\nPORT=%d\n"
+            % (self.settings.domain, self.server.server_port),
+            encoding="utf-8",
+        )
+        instances = load_instances(registry)
+        self.assertEqual(len(instances), 1)
+        self.assertEqual(instances[0].domain, self.settings.domain)
+        self.assertTrue(
+            domain_allowed(self.settings.domain, registry)
+        )
+        self.assertTrue(domain_allowed(host, registry))
+        self.assertFalse(
+            domain_allowed("other.luci." + self.settings.domain, registry)
+        )
+        self.assertFalse(domain_allowed("other.example", registry))
+
+        gate = GateServer(("127.0.0.1", 0), registry)
+        thread = threading.Thread(target=gate.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (gate.shutdown(), gate.server_close(), thread.join()))
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", gate.server_port, timeout=5
+        )
+        try:
+            connection.request(
+                "GET",
+                "/tls-allow?" + urllib.parse.urlencode({"domain": host}),
+            )
+            response = connection.getresponse()
+            _ = response.read()
+            self.assertEqual(response.status, 200)
+            connection.request(
+                "GET",
+                "/tls-allow?" + urllib.parse.urlencode({"domain": "other.example"}),
+            )
+            response = connection.getresponse()
+            _ = response.read()
+            self.assertEqual(response.status, 403)
+        finally:
+            connection.close()
 
     def test_enrollment_io_failure_does_not_consume_token(self) -> None:
         cookie = self.login()

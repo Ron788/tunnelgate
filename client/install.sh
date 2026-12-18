@@ -2,6 +2,9 @@
 # Enroll an OpenWrt 25.12+ device with Tunnelgate and install the tunnel
 # service. The tunnel runs on the stock dropbear client (dbclient); no
 # OpenSSH packages are needed.
+#
+# INSTANCE selects the local installation and init service name, so several
+# tunnels to different servers can coexist. The default stays "tunnelgate".
 set -eu
 
 die() {
@@ -10,11 +13,20 @@ die() {
 }
 
 [ "$(id -u)" = 0 ] || die "Run as root"
-[ "$#" = 2 ] || die "Usage: sh install.sh https://panel.example.com TOKEN"
+[ "$#" = 2 ] || die "Usage: [INSTANCE=name] sh install.sh https://panel.example.com TOKEN"
+
+INSTANCE=${INSTANCE:-tunnelgate}
+case "$INSTANCE" in
+    ''|*[!a-z0-9-]*|-*|[0-9]*)
+        die "Invalid INSTANCE (lowercase letters, digits, hyphens; start with a letter)"
+        ;;
+esac
+CONFIG_DIR=/etc/$INSTANCE
+SERVICE_FILE=/etc/init.d/$INSTANCE
+ENROLLMENT_CACHE=$CONFIG_DIR/enrollment.json
 
 BASE_URL=$1
 TOKEN=$2
-ENROLLMENT_CACHE=/etc/tunnelgate/enrollment.json
 case "$BASE_URL" in
     https://*) ;;
     *) die "HTTPS panel URL required" ;;
@@ -36,47 +48,53 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 [ -f "$SCRIPT_DIR/tunnel.sh" ] || die "Copy the entire client directory"
 
 install_service_files() {
-    cp "$SCRIPT_DIR/tunnel.sh" /etc/tunnelgate/tunnel.sh
-    chmod 700 /etc/tunnelgate/tunnel.sh
-    cp "$SCRIPT_DIR/tunnelgate.init" /etc/init.d/tunnelgate
-    chmod 755 /etc/init.d/tunnelgate
+    cp "$SCRIPT_DIR/tunnel.sh" "$CONFIG_DIR/tunnel.sh"
+    chmod 700 "$CONFIG_DIR/tunnel.sh"
+    sed -e "s|@INSTANCE@|$INSTANCE|g" \
+        -e "s|@CONFIG_DIR@|$CONFIG_DIR|g" \
+        "$SCRIPT_DIR/tunnelgate.init" > "$SERVICE_FILE"
+    chmod 755 "$SERVICE_FILE"
 }
 
 finish_installation() {
-    /etc/init.d/tunnelgate enable
+    "$SERVICE_FILE" enable
     # "restart" on a service unknown to procd prints
     # "Command failed: ubus call service delete ... (Not found)" while
     # still succeeding; start cleanly on the first run instead.
-    if ubus call service list '{ "name": "tunnelgate" }' 2>/dev/null | \
-        grep -q '"tunnelgate"'; then
-        /etc/init.d/tunnelgate restart
+    if ubus call service list "{ \"name\": \"$INSTANCE\" }" 2>/dev/null | \
+        grep -q "\"$INSTANCE\""; then
+        "$SERVICE_FILE" restart
     else
-        /etc/init.d/tunnelgate start
+        "$SERVICE_FILE" start
     fi
     rm -f "$ENROLLMENT_CACHE"
-    echo "Installed. Check logread -e tunnelgate"
+    if [ "$INSTANCE" = tunnelgate ]; then
+        echo "Installed. Check logread -e tunnelgate"
+    else
+        echo "Installed ($INSTANCE). Check logread -e $INSTANCE"
+    fi
 }
 
 # Devices enrolled by the previous OpenSSH-based installer keep their
-# known_hosts inside /etc/tunnelgate; dbclient reads only
+# known_hosts inside $CONFIG_DIR; dbclient reads only
 # /root/.ssh/known_hosts, so move the entry once.
 migrate_known_hosts() {
-    [ -f /etc/tunnelgate/known_hosts ] || return 0
+    [ -f "$CONFIG_DIR/known_hosts" ] || return 0
     [ -s /root/.ssh/known_hosts ] && return 0
     mkdir -p /root/.ssh
     chmod 700 /root/.ssh
-    cp /etc/tunnelgate/known_hosts /root/.ssh/known_hosts
+    cp "$CONFIG_DIR/known_hosts" /root/.ssh/known_hosts
     chmod 600 /root/.ssh/known_hosts
 }
 
-if [ -e /etc/tunnelgate/config ]; then
-    [ -s /etc/tunnelgate/config ] && [ -s /etc/tunnelgate/id_ed25519 ] || \
-        die "Incomplete installation; remove /etc/tunnelgate and retry"
-    echo "Already enrolled; skipping enrollment and restarting the service."
+if [ -e "$CONFIG_DIR/config" ]; then
+    [ -s "$CONFIG_DIR/config" ] && [ -s "$CONFIG_DIR/id_ed25519" ] || \
+        die "Incomplete installation in $CONFIG_DIR; remove it and retry"
+    echo "Already enrolled ($INSTANCE); skipping enrollment and restarting the service."
     install_service_files
     migrate_known_hosts
     [ -s /root/.ssh/known_hosts ] || \
-        die "No pinned host key; remove /etc/tunnelgate and retry"
+        die "No pinned host key; remove $CONFIG_DIR and retry"
     finish_installation
     exit 0
 fi
@@ -114,10 +132,10 @@ case "$SSH_KEYGEN" in
 esac
 
 umask 077
-mkdir -p /etc/tunnelgate
-chmod 700 /etc/tunnelgate
+mkdir -p "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR"
 
-KEY=/etc/tunnelgate/id_ed25519
+KEY=$CONFIG_DIR/id_ed25519
 # dropbearkey has no passphrase option, so the key stays unencrypted;
 # directory permissions keep it private.
 [ -f "$KEY" ] || "$SSH_KEYGEN" -t ed25519 -f "$KEY" >/dev/null
@@ -126,7 +144,7 @@ KEY=/etc/tunnelgate/id_ed25519
 PUB=$("$SSH_KEYGEN" -y -f "$KEY" 2>/dev/null | grep '^ssh-ed25519 ' || true)
 case "$PUB" in
     ssh-ed25519\ *) ;;
-    *) die "Unexpected public key format; remove /etc/tunnelgate and retry" ;;
+    *) die "Unexpected public key format; remove $CONFIG_DIR and retry" ;;
 esac
 
 # The stock OpenWrt jshn.sh reads unset variables during json_init.
@@ -185,7 +203,7 @@ fi
 
 # dbclient supports neither UserKnownHostsFile nor any other way to point it
 # at a service-specific file, so the pinned host key lives in
-# /root/.ssh/known_hosts.
+# /root/.ssh/known_hosts and is shared by all local instances.
 mkdir -p /root/.ssh
 chmod 700 /root/.ssh
 KNOWN=/root/.ssh/known_hosts
@@ -209,8 +227,8 @@ install_service_files
 
 printf 'SERVER_HOST=%s\nSERVER_PORT=%s\nSERVER_USER=%s\nREMOTE_SSH_PORT=%s\nREMOTE_LUCI_PORT=%s\nSSH_BIN=%s\n' \
     "$HOST" "$PORT" "$USER" "$SSH_PORT" "$LUCI_PORT" "$SSH_BIN" \
-    > /etc/tunnelgate/config.tmp
-chmod 600 /etc/tunnelgate/config.tmp
-mv -f /etc/tunnelgate/config.tmp /etc/tunnelgate/config
+    > "$CONFIG_DIR/config.tmp"
+chmod 600 "$CONFIG_DIR/config.tmp"
+mv -f "$CONFIG_DIR/config.tmp" "$CONFIG_DIR/config"
 
 finish_installation

@@ -1,10 +1,25 @@
 #!/bin/sh
 # Install Tunnelgate on Debian/Ubuntu with systemd and Caddy.
+#
+# Defaults match the original single-instance installation. Override
+# INSTANCE, PANEL_PORT, SSH_PORT, TUNNEL_PORT_FIRST and TUNNEL_PORT_LAST
+# (and optionally SSH_USER) to run another independent panel next to it.
 set -eu
 
 die() {
     echo "deploy: $*" >&2
     exit 1
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+port_in_range() {
+    [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
 [ "$(id -u)" = 0 ] || die "Run as root"
@@ -26,70 +41,264 @@ for label in $DOMAIN; do
 done
 IFS=$old_ifs
 
+INSTANCE=${INSTANCE:-tunnelgate}
+case "$INSTANCE" in
+    ''|*[!a-z0-9-]*|-*|[0-9]*)
+        die "Invalid INSTANCE (lowercase letters, digits, hyphens; start with a letter)"
+        ;;
+esac
+case "$INSTANCE" in
+    tunnelgate-tlsgate|tunnelgate-instances)
+        die "INSTANCE name $INSTANCE is reserved"
+        ;;
+esac
+
+if [ "$INSTANCE" = tunnelgate ]; then
+    SSH_USER=${SSH_USER:-tg-tunnel}
+else
+    SSH_USER=${SSH_USER:-tg-$INSTANCE}
+fi
+case "$SSH_USER" in
+    ''|*[!a-z0-9_-]*|-*|[0-9]*)
+        die "Invalid SSH_USER (lowercase letters, digits, underscores, hyphens)"
+        ;;
+esac
+[ "${#SSH_USER}" -le 32 ] || die "SSH_USER is too long"
+
+PANEL_PORT=${PANEL_PORT:-8080}
+SSH_PORT=${SSH_PORT:-2222}
+TUNNEL_PORT_FIRST=${TUNNEL_PORT_FIRST:-20000}
+TUNNEL_PORT_LAST=${TUNNEL_PORT_LAST:-60000}
+GATE_PORT=8099
+
+for value in "$PANEL_PORT" "$SSH_PORT" \
+    "$TUNNEL_PORT_FIRST" "$TUNNEL_PORT_LAST"; do
+    is_uint "$value" || die "Invalid port or port range: $value"
+done
+[ "$PANEL_PORT" -ge 1 ] && [ "$PANEL_PORT" -le 65535 ] ||
+    die "PANEL_PORT is out of range"
+[ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ] ||
+    die "SSH_PORT is out of range"
+[ "$TUNNEL_PORT_FIRST" -ge 1024 ] &&
+    [ "$TUNNEL_PORT_LAST" -le 65534 ] ||
+    die "Tunnel ports must be in 1024..65534"
+[ "$TUNNEL_PORT_FIRST" -le "$TUNNEL_PORT_LAST" ] ||
+    die "TUNNEL_PORT_FIRST is greater than TUNNEL_PORT_LAST"
+TUNNEL_PORT_LAST_USED=$((TUNNEL_PORT_FIRST +
+    ((TUNNEL_PORT_LAST - TUNNEL_PORT_FIRST) / 2) * 2 + 1))
+
+if [ "$PANEL_PORT" = "$SSH_PORT" ] ||
+    [ "$PANEL_PORT" = "$GATE_PORT" ] ||
+    [ "$SSH_PORT" = "$GATE_PORT" ]; then
+    die "PANEL_PORT, SSH_PORT and the internal TLS gate port $GATE_PORT must differ"
+fi
+for reserved in "$PANEL_PORT" "$SSH_PORT" "$GATE_PORT"; do
+    if port_in_range "$reserved" "$TUNNEL_PORT_FIRST" \
+        "$TUNNEL_PORT_LAST_USED"; then
+        die "Port $reserved is inside the tunnel port range"
+    fi
+done
+
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 [ -f "$ROOT/server/main.py" ] || die "server/main.py not found"
 [ -d "$ROOT/server/tunnelgate" ] || die "server/tunnelgate not found"
 [ -d "$ROOT/deploy/files" ] || die "deploy/files not found"
+[ -f "$ROOT/deploy/files/sshd_config.in" ] ||
+    die "deploy/files/sshd_config.in not found"
+[ -f "$ROOT/server/tunnelgate/tlsgate.py" ] ||
+    die "server/tunnelgate/tlsgate.py not found"
+
+INSTALL_DIR=/opt/$INSTANCE
+ETC_DIR=/etc/$INSTANCE
+DATA_DIR=/var/lib/$INSTANCE
+PID_FILE=/run/$INSTANCE-sshd.pid
+REGISTRY_DIR=/etc/tunnelgate-instances
+REGISTRY_FILE=$REGISTRY_DIR/$INSTANCE.env
+TLSGATE_DIR=/opt/tunnelgate-tlsgate
+
+# Refuse configurations that would collide with already registered
+# instances. Reinstalling the same INSTANCE updates it in place.
+if [ -d "$REGISTRY_DIR" ]; then
+    for envfile in "$REGISTRY_DIR"/*.env; do
+        [ -f "$envfile" ] || continue
+        [ "$envfile" = "$REGISTRY_FILE" ] && continue
+
+        other_name=${envfile##*/}
+        other_name=${other_name%.env}
+        other_domain=$(sed -n 's/^DOMAIN=//p' "$envfile" | head -n 1)
+        other_panel=$(sed -n 's/^PORT=//p' "$envfile" | head -n 1)
+        other_ssh_port=$(sed -n 's/^SSH_PORT=//p' "$envfile" | head -n 1)
+        other_user=$(sed -n 's/^SSH_USER=//p' "$envfile" | head -n 1)
+        other_first=$(sed -n 's/^TUNNEL_PORT_FIRST=//p' "$envfile" |
+            head -n 1)
+        other_last=$(sed -n 's/^TUNNEL_PORT_LAST=//p' "$envfile" |
+            head -n 1)
+
+        if [ -n "$other_domain" ]; then
+            if [ "$other_domain" = "$DOMAIN" ]; then
+                die "Domain $DOMAIN is already used by instance $other_name"
+            fi
+            case "$DOMAIN" in
+                *".luci.$other_domain")
+                    die "Domain $DOMAIN overlaps the LuCI namespace of instance $other_name"
+                    ;;
+            esac
+            case "$other_domain" in
+                *".luci.$DOMAIN")
+                    die "Domain $other_domain overlaps the LuCI namespace of $DOMAIN"
+                    ;;
+            esac
+        fi
+
+        if [ -n "$other_user" ] && [ "$other_user" = "$SSH_USER" ]; then
+            die "SSH_USER $SSH_USER is already used by instance $other_name"
+        fi
+
+        for other_port in "$other_panel" "$other_ssh_port"; do
+            is_uint "$other_port" || continue
+            if [ "$PANEL_PORT" = "$other_port" ] ||
+                [ "$SSH_PORT" = "$other_port" ] ||
+                [ "$GATE_PORT" = "$other_port" ]; then
+                die "Port $other_port is already used by instance $other_name"
+            fi
+            if port_in_range "$other_port" "$TUNNEL_PORT_FIRST" \
+                "$TUNNEL_PORT_LAST_USED"; then
+                die "Port $other_port of instance $other_name is inside the tunnel port range"
+            fi
+        done
+
+        if is_uint "$other_first" && is_uint "$other_last"; then
+            [ "$other_first" -le "$other_last" ] || continue
+            other_last_used=$((other_first +
+                ((other_last - other_first) / 2) * 2 + 1))
+            if [ "$TUNNEL_PORT_FIRST" -le "$other_last_used" ] &&
+                [ "$other_first" -le "$TUNNEL_PORT_LAST_USED" ]; then
+                die "Tunnel port ranges of $INSTANCE and $other_name overlap"
+            fi
+            for reserved in "$PANEL_PORT" "$SSH_PORT" "$GATE_PORT"; do
+                if port_in_range "$reserved" "$other_first" \
+                    "$other_last_used"; then
+                    die "Port $reserved is inside the tunnel port range of instance $other_name"
+                fi
+            done
+        fi
+    done
+fi
+
+if id "$SSH_USER" >/dev/null 2>&1; then
+    EXISTING_HOME=$(getent passwd "$SSH_USER" | cut -d: -f6)
+    if [ "$EXISTING_HOME" != "$DATA_DIR" ]; then
+        die "SSH_USER $SSH_USER already exists with home $EXISTING_HOME, expected $DATA_DIR"
+    fi
+fi
 
 apt-get update
 apt-get install -y python3 openssh-server caddy
 
-if ! id tg-tunnel >/dev/null 2>&1; then
-    useradd --system --home-dir /var/lib/tunnelgate \
-        --shell /usr/sbin/nologin tg-tunnel
+if ! id "$SSH_USER" >/dev/null 2>&1; then
+    useradd --system --home-dir "$DATA_DIR" \
+        --shell /usr/sbin/nologin "$SSH_USER"
 fi
 # Key-only authentication; a locked password field can reject public-key logins.
-usermod -p '*' tg-tunnel
+usermod -p '*' "$SSH_USER"
 
-# 711: sshd checks authorized_keys as tg-tunnel and must be able to traverse
-# the directory, while the files inside stay private to root.
-install -d -m 711 /var/lib/tunnelgate
-install -d -m 755 /opt/tunnelgate /opt/tunnelgate/server \
-    /opt/tunnelgate/server/tunnelgate /etc/tunnelgate
-install -m 644 "$ROOT/server/__init__.py" /opt/tunnelgate/server/__init__.py
-install -m 644 "$ROOT/server/main.py" /opt/tunnelgate/server/main.py
+# 711: sshd checks authorized_keys as the tunnel user and must be able to
+# traverse the directory, while the files inside stay private to root.
+install -d -m 711 "$DATA_DIR"
+install -d -m 755 "$INSTALL_DIR" "$INSTALL_DIR/server" \
+    "$INSTALL_DIR/server/tunnelgate" "$ETC_DIR" "$REGISTRY_DIR" "$TLSGATE_DIR"
+install -m 644 "$ROOT/server/__init__.py" "$INSTALL_DIR/server/__init__.py"
+install -m 644 "$ROOT/server/main.py" "$INSTALL_DIR/server/main.py"
 install -m 644 "$ROOT/server/tunnelgate/"*.py \
-    /opt/tunnelgate/server/tunnelgate/
+    "$INSTALL_DIR/server/tunnelgate/"
+install -m 644 "$ROOT/server/tunnelgate/tlsgate.py" \
+    "$TLSGATE_DIR/tlsgate.py"
 
-if [ ! -f /etc/tunnelgate/ssh_host_ed25519_key ]; then
-    ssh-keygen -q -t ed25519 -N '' -f /etc/tunnelgate/ssh_host_ed25519_key
+if [ ! -f "$ETC_DIR/ssh_host_ed25519_key" ]; then
+    ssh-keygen -q -t ed25519 -N '' -f "$ETC_DIR/ssh_host_ed25519_key"
 fi
-chmod 600 /etc/tunnelgate/ssh_host_ed25519_key
-HOST_KEY=$(ssh-keygen -y -f /etc/tunnelgate/ssh_host_ed25519_key | cut -d ' ' -f 1,2)
+chmod 600 "$ETC_DIR/ssh_host_ed25519_key"
+HOST_KEY=$(ssh-keygen -y -f "$ETC_DIR/ssh_host_ed25519_key" |
+    cut -d ' ' -f 1,2)
 case "$HOST_KEY" in
     ssh-ed25519\ *) ;;
     *) die "Invalid SSH host key" ;;
 esac
-printf '%s\n' "$HOST_KEY" > /etc/tunnelgate/ssh_host_ed25519_key.pub
-chmod 644 /etc/tunnelgate/ssh_host_ed25519_key.pub
+printf '%s\n' "$HOST_KEY" > "$ETC_DIR/ssh_host_ed25519_key.pub"
+chmod 644 "$ETC_DIR/ssh_host_ed25519_key.pub"
 
 (
     umask 077
-    sed -e "s|@DOMAIN@|$DOMAIN|g" -e "s|@HOST_KEY@|$HOST_KEY|g" \
-        "$ROOT/deploy/files/server.env.in" > /etc/tunnelgate/server.env
+    sed -e "s|@DOMAIN@|$DOMAIN|g" \
+        -e "s|@SSH_USER@|$SSH_USER|g" \
+        -e "s|@SSH_PORT@|$SSH_PORT|g" \
+        -e "s|@HOST_KEY@|$HOST_KEY|g" \
+        -e "s|@DATA_DIR@|$DATA_DIR|g" \
+        -e "s|@PANEL_PORT@|$PANEL_PORT|g" \
+        -e "s|@TUNNEL_PORT_FIRST@|$TUNNEL_PORT_FIRST|g" \
+        -e "s|@TUNNEL_PORT_LAST@|$TUNNEL_PORT_LAST|g" \
+        "$ROOT/deploy/files/server.env.in" > "$ETC_DIR/server.env"
 )
-chmod 600 /etc/tunnelgate/server.env
+chmod 600 "$ETC_DIR/server.env"
 
-install -m 644 "$ROOT/deploy/files/sshd_config" \
-    /etc/tunnelgate/sshd_config
-install -m 644 "$ROOT/deploy/files/tunnelgate.service" \
-    /etc/systemd/system/tunnelgate.service
-install -m 644 "$ROOT/deploy/files/tunnelgate-sshd.service" \
-    /etc/systemd/system/tunnelgate-sshd.service
-install -m 644 "$ROOT/deploy/files/Caddyfile" /etc/tunnelgate/Caddyfile
+sed -e "s|@SSH_PORT@|$SSH_PORT|g" \
+    -e "s|@ETC_DIR@|$ETC_DIR|g" \
+    -e "s|@PID_FILE@|$PID_FILE|g" \
+    -e "s|@DATA_DIR@|$DATA_DIR|g" \
+    -e "s|@SSH_USER@|$SSH_USER|g" \
+    "$ROOT/deploy/files/sshd_config.in" > "$ETC_DIR/sshd_config"
+chmod 644 "$ETC_DIR/sshd_config"
+
+sed -e "s|@INSTANCE@|$INSTANCE|g" \
+    -e "s|@ETC_DIR@|$ETC_DIR|g" \
+    -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" \
+    -e "s|@DATA_DIR@|$DATA_DIR|g" \
+    "$ROOT/deploy/files/tunnelgate.service.in" \
+    > "/etc/systemd/system/$INSTANCE.service"
+sed -e "s|@INSTANCE@|$INSTANCE|g" \
+    -e "s|@ETC_DIR@|$ETC_DIR|g" \
+    "$ROOT/deploy/files/tunnelgate-sshd.service.in" \
+    > "/etc/systemd/system/$INSTANCE-sshd.service"
+chmod 644 "/etc/systemd/system/$INSTANCE.service" \
+    "/etc/systemd/system/$INSTANCE-sshd.service"
+install -m 644 "$ROOT/deploy/files/tunnelgate-tlsgate.service" \
+    /etc/systemd/system/tunnelgate-tlsgate.service
+
+install -m 644 "$ROOT/deploy/files/Caddyfile" "$REGISTRY_DIR/Caddyfile"
+printf 'import %s\n' "$REGISTRY_DIR/Caddyfile" > "$ETC_DIR/Caddyfile"
+chmod 644 "$ETC_DIR/Caddyfile"
+
+CADDY_MATCHER="tg_$(printf '%s' "$INSTANCE" | tr '-' '_')"
+cat > "$REGISTRY_DIR/$INSTANCE.caddy" <<EOF
+@$CADDY_MATCHER host $DOMAIN *.luci.$DOMAIN
+handle @$CADDY_MATCHER {
+    reverse_proxy 127.0.0.1:$PANEL_PORT
+}
+EOF
+chmod 644 "$REGISTRY_DIR/$INSTANCE.caddy"
+
+{
+    printf 'DOMAIN=%s\n' "$DOMAIN"
+    printf 'PORT=%s\n' "$PANEL_PORT"
+    printf 'SSH_PORT=%s\n' "$SSH_PORT"
+    printf 'SSH_USER=%s\n' "$SSH_USER"
+    printf 'TUNNEL_PORT_FIRST=%s\n' "$TUNNEL_PORT_FIRST"
+    printf 'TUNNEL_PORT_LAST=%s\n' "$TUNNEL_PORT_LAST"
+} > "$REGISTRY_FILE"
+chmod 644 "$REGISTRY_FILE"
 
 if [ -f /etc/caddy/Caddyfile ] && [ ! -f /etc/caddy/Caddyfile.tunnelgate-original ]; then
     cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.tunnelgate-original
 fi
 
 systemctl daemon-reload
-systemctl enable tunnelgate tunnelgate-sshd
-systemctl restart tunnelgate tunnelgate-sshd
+systemctl enable "$INSTANCE" "$INSTANCE-sshd" tunnelgate-tlsgate
+systemctl restart "$INSTANCE" "$INSTANCE-sshd" tunnelgate-tlsgate
 
-echo "Generated /etc/tunnelgate/Caddyfile."
+echo "Generated $ETC_DIR/Caddyfile (imports $REGISTRY_DIR/Caddyfile)."
 echo "On a dedicated server, install it with:"
-echo "  caddy validate --config /etc/tunnelgate/Caddyfile --adapter caddyfile"
-echo "  cp /etc/tunnelgate/Caddyfile /etc/caddy/Caddyfile"
+echo "  caddy validate --config $ETC_DIR/Caddyfile --adapter caddyfile"
+echo "  cp $ETC_DIR/Caddyfile /etc/caddy/Caddyfile"
 echo "  systemctl reload caddy"
-echo "Admin key: sudo cat /var/lib/tunnelgate/admin-key"
+echo "Admin key: sudo cat $DATA_DIR/admin-key"
 echo "Configure DNS $DOMAIN and *.luci.$DOMAIN, then enable the Caddy configuration."
