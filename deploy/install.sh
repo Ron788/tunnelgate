@@ -4,6 +4,10 @@
 # Defaults match the original single-instance installation. Override
 # INSTANCE, PANEL_PORT, SSH_PORT, TUNNEL_PORT_FIRST and TUNNEL_PORT_LAST
 # (and optionally SSH_USER) to run another independent panel next to it.
+# With --import ARCHIVE the instance is restored from a migration export
+# (docs/server.md): the domain, instance name, user, ports, device
+# database, admin key and SSH host key all come from the archive, so
+# devices reconnect without being reconfigured.
 set -eu
 
 die() {
@@ -23,9 +27,58 @@ port_in_range() {
 }
 
 [ "$(id -u)" = 0 ] || die "Run as root"
-[ "$#" = 1 ] || die "Usage: sh deploy/install.sh panel.example.com"
 
-DOMAIN=$1
+# Normal mode installs a fresh instance for a DOMAIN argument. Import
+# mode restores an instance from a migration archive: its manifest
+# provides the domain and every other parameter.
+IMPORT_ARCHIVE=
+if [ "${1:-}" = "--import" ]; then
+    [ "$#" = 2 ] || die "Usage: sh deploy/install.sh --import archive.tar.gz"
+    IMPORT_ARCHIVE=$2
+else
+    [ "$#" = 1 ] || die "Usage: sh deploy/install.sh panel.example.com"
+    DOMAIN=$1
+fi
+
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+[ -f "$ROOT/server/main.py" ] || die "server/main.py not found"
+[ -d "$ROOT/server/tunnelgate" ] || die "server/tunnelgate not found"
+[ -d "$ROOT/deploy/files" ] || die "deploy/files not found"
+[ -f "$ROOT/deploy/files/sshd_config.in" ] ||
+    die "deploy/files/sshd_config.in not found"
+[ -f "$ROOT/server/tunnelgate/tlsgate.py" ] ||
+    die "server/tunnelgate/tlsgate.py not found"
+[ -f "$ROOT/deploy/import_config.py" ] ||
+    die "deploy/import_config.py not found"
+
+# Import mode: validate the archive and read the instance parameters from
+# its manifest before anything else. They override the environment: a
+# migration must keep the domain, the SSH port and the host key that the
+# devices already rely on.
+IMPORT_DIR=
+IMPORT_PUB=
+if [ -n "$IMPORT_ARCHIVE" ]; then
+    [ -f "$IMPORT_ARCHIVE" ] || die "Archive not found: $IMPORT_ARCHIVE"
+    if ! command -v python3 >/dev/null 2>&1; then
+        apt-get update
+        apt-get install -y python3
+    fi
+    IMPORT_DIR=$(mktemp -d /tmp/tunnelgate-import.XXXXXX)
+    if ! python3 "$ROOT/deploy/import_config.py" "$IMPORT_ARCHIVE" \
+        "$IMPORT_DIR" > "$IMPORT_DIR/params"; then
+        die "Import failed: $IMPORT_ARCHIVE is not a valid Tunnelgate export"
+    fi
+    INSTANCE=$(sed -n 's/^INSTANCE=//p' "$IMPORT_DIR/params" | head -n 1)
+    DOMAIN=$(sed -n 's/^DOMAIN=//p' "$IMPORT_DIR/params" | head -n 1)
+    SSH_USER=$(sed -n 's/^SSH_USER=//p' "$IMPORT_DIR/params" | head -n 1)
+    PANEL_PORT=$(sed -n 's/^PANEL_PORT=//p' "$IMPORT_DIR/params" | head -n 1)
+    SSH_PORT=$(sed -n 's/^SSH_PORT=//p' "$IMPORT_DIR/params" | head -n 1)
+    TUNNEL_PORT_FIRST=$(sed -n 's/^TUNNEL_PORT_FIRST=//p' \
+        "$IMPORT_DIR/params" | head -n 1)
+    TUNNEL_PORT_LAST=$(sed -n 's/^TUNNEL_PORT_LAST=//p' \
+        "$IMPORT_DIR/params" | head -n 1)
+    [ -n "$DOMAIN" ] || die "Import failed: archive manifest has no domain"
+fi
 case "$DOMAIN" in
     ''|*[!a-z0-9.-]*|.*|*.) die "Invalid domain" ;;
 esac
@@ -98,15 +151,6 @@ for reserved in "$PANEL_PORT" "$SSH_PORT" "$GATE_PORT"; do
         die "Port $reserved is inside the tunnel port range"
     fi
 done
-
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-[ -f "$ROOT/server/main.py" ] || die "server/main.py not found"
-[ -d "$ROOT/server/tunnelgate" ] || die "server/tunnelgate not found"
-[ -d "$ROOT/deploy/files" ] || die "deploy/files not found"
-[ -f "$ROOT/deploy/files/sshd_config.in" ] ||
-    die "deploy/files/sshd_config.in not found"
-[ -f "$ROOT/server/tunnelgate/tlsgate.py" ] ||
-    die "server/tunnelgate/tlsgate.py not found"
 
 INSTALL_DIR=/opt/$INSTANCE
 ETC_DIR=/etc/$INSTANCE
@@ -214,6 +258,30 @@ install -m 644 "$ROOT/server/tunnelgate/"*.py \
 install -m 644 "$ROOT/server/tunnelgate/tlsgate.py" \
     "$TLSGATE_DIR/tlsgate.py"
 
+# Import mode: stop the instance (if it runs here) and place the archive
+# data before services are (re)started. Existing instance data is kept
+# with a timestamped suffix so a failed migration stays recoverable.
+if [ -n "$IMPORT_ARCHIVE" ]; then
+    systemctl stop "$INSTANCE" "$INSTANCE-sshd" 2>/dev/null || true
+    stamp=$(date +%Y%m%d-%H%M%S)
+    for preserved in state.db admin-key; do
+        if [ -f "$DATA_DIR/$preserved" ]; then
+            cp -p "$DATA_DIR/$preserved" \
+                "$DATA_DIR/$preserved.pre-import-$stamp"
+            echo "Existing $preserved saved as $preserved.pre-import-$stamp"
+        fi
+    done
+    install -m 600 "$IMPORT_DIR/state.db" "$DATA_DIR/state.db"
+    install -m 600 "$IMPORT_DIR/admin-key" "$DATA_DIR/admin-key"
+    install -m 600 "$IMPORT_DIR/ssh_host_ed25519_key" \
+        "$ETC_DIR/ssh_host_ed25519_key"
+    install -m 644 "$IMPORT_DIR/ssh_host_ed25519_key.pub" \
+        "$ETC_DIR/ssh_host_ed25519_key.pub"
+    IMPORT_PUB=$(cut -d ' ' -f 1,2 "$ETC_DIR/ssh_host_ed25519_key.pub")
+    rm -rf "$IMPORT_DIR"
+    echo "Restored instance data from $IMPORT_ARCHIVE."
+fi
+
 if [ ! -f "$ETC_DIR/ssh_host_ed25519_key" ]; then
     ssh-keygen -q -t ed25519 -N '' -f "$ETC_DIR/ssh_host_ed25519_key"
 fi
@@ -224,15 +292,24 @@ case "$HOST_KEY" in
     ssh-ed25519\ *) ;;
     *) die "Invalid SSH host key" ;;
 esac
+
+# Devices pinned the public host key from the archive, so the imported
+# private key must match it exactly.
+if [ -n "$IMPORT_ARCHIVE" ] && [ "$HOST_KEY" != "$IMPORT_PUB" ]; then
+    die "Archive host key is inconsistent: the private key does not match its public key"
+fi
+
 printf '%s\n' "$HOST_KEY" > "$ETC_DIR/ssh_host_ed25519_key.pub"
 chmod 644 "$ETC_DIR/ssh_host_ed25519_key.pub"
 
 (
     umask 077
     sed -e "s|@DOMAIN@|$DOMAIN|g" \
+        -e "s|@INSTANCE@|$INSTANCE|g" \
         -e "s|@SSH_USER@|$SSH_USER|g" \
         -e "s|@SSH_PORT@|$SSH_PORT|g" \
         -e "s|@HOST_KEY@|$HOST_KEY|g" \
+        -e "s|@SSH_HOST_KEY_FILE@|$ETC_DIR/ssh_host_ed25519_key|g" \
         -e "s|@DATA_DIR@|$DATA_DIR|g" \
         -e "s|@PANEL_PORT@|$PANEL_PORT|g" \
         -e "s|@TUNNEL_PORT_FIRST@|$TUNNEL_PORT_FIRST|g" \
@@ -295,6 +372,9 @@ systemctl daemon-reload
 systemctl enable "$INSTANCE" "$INSTANCE-sshd" tunnelgate-tlsgate
 systemctl restart "$INSTANCE" "$INSTANCE-sshd" tunnelgate-tlsgate
 
+if [ -n "$IMPORT_ARCHIVE" ]; then
+    echo "Configuration imported from $IMPORT_ARCHIVE: devices, admin key and host key restored."
+fi
 echo "Generated $ETC_DIR/Caddyfile (imports $REGISTRY_DIR/Caddyfile)."
 echo "On a dedicated server, install it with:"
 echo "  caddy validate --config $ETC_DIR/Caddyfile --adapter caddyfile"

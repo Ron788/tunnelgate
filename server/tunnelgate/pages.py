@@ -73,6 +73,12 @@ def dashboard_page(devices: list[Device], active_ports: set[int]) -> str:
                 rid,
             )
         )
+    cards.append(
+        "<article><h2>Конфигурация</h2>"
+        + "<p>Архив для переноса сервера: устройства, ключ администратора "
+        + "и SSH-ключ сервера. Храните его как пароль.</p>"
+        + '<a href="/export">Скачать (tar.gz)</a></article>'
+    )
     cards.append('<form method="post" action="/logout"><button>Выйти</button></form>')
     return layout("".join(cards))
 

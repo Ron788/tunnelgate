@@ -10,6 +10,7 @@ from typing import ClassVar, cast
 
 from . import pages
 from .app import App
+from .backup import ExportError, build_archive
 from .security import hash_token, normalize_public_key
 from .storage import Device, PortPoolExhausted
 from .tunnels import active_ports, terminate_tunnels
@@ -246,6 +247,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             if path == "/logout":
                 return self.logout()
             return self.send(404, "Not found")
+        if path == "/export":
+            return self.export_config()
         if path.startswith("/open/"):
             return self.open_luci(path)
         if path != "/":
@@ -304,6 +307,21 @@ class PanelHandler(BaseHTTPRequestHandler):
     def dashboard(self) -> None:
         body = pages.dashboard_page(self.app.store.list_devices(), active_ports())
         return self.send(200, body)
+
+    def export_config(self) -> None:
+        """Send the migration archive; backup.py documents its contents."""
+        settings = self.app.settings
+        try:
+            data = build_archive(settings, self.app.store.db_path, self.app.admin_key)
+        except ExportError as exc:
+            raise HttpError(500, str(exc))
+        name = f"{settings.instance}-export-{time.strftime('%Y%m%d')}.tar.gz"
+        return self.send(
+            200,
+            data,
+            "application/gzip",
+            {"Content-Disposition": f'attachment; filename="{name}"'},
+        )
 
     def enroll(self) -> None:
         data = self.json_body()

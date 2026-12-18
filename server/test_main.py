@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -8,12 +10,15 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
 import urllib.parse
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar, cast
 from unittest import mock
 
@@ -23,6 +28,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from server.tunnelgate.app import App, create_app
+from server.tunnelgate.backup import (
+    DATA_FILES,
+    ExportError,
+    build_archive,
+)
+from server.tunnelgate.backup import main as backup_main
 from server.tunnelgate.config import Settings
 from server.tunnelgate.storage import (
     Device,
@@ -144,8 +155,9 @@ class PanelIntegration(unittest.TestCase):
             ssh_host="panel.example.test",
             ssh_port=2222,
             ssh_user="tunnel",
-            host_key="ssh-ed25519 TEST",
+            host_key=" ".join(self.public_key.split()[:2]),
             port=8080,
+            host_key_file=self.keydir.name + "/key",
         )
         self.app = create_app(self.settings)
         self.server = PanelServer(("127.0.0.1", 0), self.app)
@@ -158,7 +170,7 @@ class PanelIntegration(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
-    def request(
+    def request_raw(
         self,
         path: str,
         method: str = "GET",
@@ -166,7 +178,7 @@ class PanelIntegration(unittest.TestCase):
         cookie: str = "",
         host: str | None = None,
         headers: dict[str, str] | None = None,
-    ) -> tuple[int, dict[str, str], str]:
+    ) -> tuple[int, dict[str, str], bytes]:
         host = host or self.settings.domain
         request_headers = {
             "Host": host,
@@ -181,9 +193,23 @@ class PanelIntegration(unittest.TestCase):
         connection.request(method, path, body, request_headers)
         response = connection.getresponse()
         data = response.read()
-        result = response.status, dict(response.getheaders()), data.decode()
+        result = response.status, dict(response.getheaders()), data
         connection.close()
         return result
+
+    def request(
+        self,
+        path: str,
+        method: str = "GET",
+        body: str | None = None,
+        cookie: str = "",
+        host: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], str]:
+        status, headers, data = self.request_raw(
+            path, method, body, cookie, host, headers
+        )
+        return status, headers, data.decode()
 
     def login(self) -> str:
         status, headers, _ = self.request(
@@ -238,6 +264,35 @@ class PanelIntegration(unittest.TestCase):
         )
         status, _, body = self.request("/api/enroll", "POST", payload)
         return status, body
+
+    def export(self, cookie: str) -> tuple[dict[str, str], bytes]:
+        status, headers, data = self.request_raw("/export", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/gzip")
+        self.assertIn("attachment", headers["Content-Disposition"])
+        return headers, data
+
+    def run_import(
+        self, raw: bytes, name: str = "export.tar.gz"
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        archive_path = Path(directory.name) / name
+        _ = archive_path.write_bytes(raw)
+        target = Path(directory.name) / "out"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "deploy" / "import_config.py"),
+                str(archive_path),
+                str(target),
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        return result, target
 
     def test_login_session_and_panel_requests(self) -> None:
         status, headers, body = self.request("/")
@@ -628,6 +683,236 @@ class PanelIntegration(unittest.TestCase):
         # This test process is not sshd, so terminate_tunnels must not kill it.
         terminate_tunnels([port])
         self.assertTrue(listening_inodes({port}))
+
+    def test_export_requires_admin_session(self) -> None:
+        status, _, body = self.request("/export")
+        self.assertEqual(status, 200)
+        self.assertIn("Ключ администратора", body)
+
+    def test_export_archive_contents(self) -> None:
+        cookie = self.login()
+        token, _ = self.add_device(cookie, "Exported")
+        self.assertEqual(self.enroll(token)[0], 200)
+        headers, raw = self.export(cookie)
+        self.assertIn('filename="tunnelgate-export-', headers["Content-Disposition"])
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+            names = archive.getnames()
+            self.assertEqual(set(names), {"manifest.json", *DATA_FILES})
+            manifest = cast(
+                dict[str, object], json.loads(self._member(archive, "manifest.json"))
+            )
+            self.assertEqual(manifest["format"], "tunnelgate-export")
+            self.assertEqual(manifest["version"], 1)
+            self.assertEqual(manifest["instance"], "tunnelgate")
+            self.assertEqual(manifest["domain"], self.settings.domain)
+            self.assertEqual(manifest["ssh_user"], self.settings.ssh_user)
+            self.assertEqual(manifest["ssh_port"], self.settings.ssh_port)
+            self.assertEqual(manifest["panel_port"], self.settings.port)
+            self.assertEqual(manifest["tunnel_port_first"], 20000)
+            self.assertEqual(manifest["tunnel_port_last"], 29999)
+            self.assertEqual(manifest["host_public_key"], self.settings.host_key)
+            files = cast(dict[str, str], manifest["files"])
+            for name, digest in files.items():
+                content = self._member(archive, name)
+                self.assertEqual(hashlib.sha256(content).hexdigest(), digest)
+            self.assertEqual(
+                self._member(archive, "admin-key").decode(),
+                self.app.admin_key + "\n",
+            )
+            self.assertEqual(
+                self._member(archive, "ssh_host_ed25519_key"),
+                Path(self.keydir.name + "/key").read_bytes(),
+            )
+            database = self._member(archive, "state.db")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.db"
+            _ = path.write_bytes(database)
+            connection = sqlite3.connect(path)
+            try:
+                devices = cast(
+                    tuple[int],
+                    connection.execute("SELECT COUNT(*) FROM devices").fetchone(),
+                )
+                sessions = cast(
+                    tuple[int],
+                    connection.execute("SELECT COUNT(*) FROM sessions").fetchone(),
+                )
+            finally:
+                connection.close()
+        self.assertEqual(devices[0], 1)
+        # Admin and LuCI sessions are transient and stay out of the archive.
+        self.assertEqual(sessions[0], 0)
+
+    def test_export_requires_configured_host_key(self) -> None:
+        settings = replace(self.settings, host_key_file="")
+        with self.assertRaises(ExportError):
+            _ = build_archive(settings, self.app.store.db_path, self.app.admin_key)
+        settings = replace(self.settings, host_key="ssh-ed25519 AAAAwrong")
+        with self.assertRaises(ExportError):
+            _ = build_archive(settings, self.app.store.db_path, self.app.admin_key)
+
+    def test_import_config_restores_parameters_and_files(self) -> None:
+        cookie = self.login()
+        token, device = self.add_device(cookie, "Migrated")
+        self.assertEqual(self.enroll(token)[0], 200)
+        _, raw = self.export(cookie)
+        result, out = self.run_import(raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        params = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(params["INSTANCE"], "tunnelgate")
+        self.assertEqual(params["DOMAIN"], self.settings.domain)
+        self.assertEqual(params["SSH_USER"], self.settings.ssh_user)
+        self.assertEqual(params["SSH_PORT"], str(self.settings.ssh_port))
+        self.assertEqual(params["PANEL_PORT"], str(self.settings.port))
+        self.assertEqual(params["TUNNEL_PORT_FIRST"], "20000")
+        self.assertEqual(params["TUNNEL_PORT_LAST"], "29999")
+        self.assertEqual((out / "admin-key").read_text().strip(), self.app.admin_key)
+        self.assertEqual(
+            (out / "ssh_host_ed25519_key").read_bytes(),
+            Path(self.keydir.name + "/key").read_bytes(),
+        )
+        connection = sqlite3.connect(out / "state.db")
+        try:
+            row = cast(
+                tuple[object, ...],
+                connection.execute(
+                    "SELECT id, name, sshport, luciport FROM devices"
+                ).fetchone(),
+            )
+        finally:
+            connection.close()
+        self.assertEqual(row[0], device.id)
+        self.assertEqual(row[1], "Migrated")
+        self.assertEqual(row[2], device.sshport)
+        self.assertEqual(row[3], device.luciport)
+
+    def test_restored_archive_rebuilds_working_panel(self) -> None:
+        cookie = self.login()
+        token, device = self.add_device(cookie, "Migrated")
+        self.assertEqual(self.enroll(token)[0], 200)
+        _, raw = self.export(cookie)
+        result, out = self.run_import(raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            _ = (data_dir / "state.db").write_bytes((out / "state.db").read_bytes())
+            _ = (data_dir / "admin-key").write_bytes((out / "admin-key").read_bytes())
+            settings = replace(self.settings, data_dir=data_dir)
+            app = create_app(settings)
+            devices = app.store.list_devices()
+            self.assertEqual(len(devices), 1)
+            restored = devices[0]
+            self.assertEqual(restored.id, device.id)
+            self.assertEqual(restored.name, "Migrated")
+            self.assertEqual(restored.sshport, device.sshport)
+            self.assertEqual(restored.luciport, device.luciport)
+            self.assertEqual(restored.pubkey, " ".join(self.public_key.split()[:2]))
+            self.assertEqual(app.admin_key, self.app.admin_key)
+            keys = (data_dir / "authorized_keys").read_text()
+            self.assertIn(f'permitlisten="127.0.0.1:{device.sshport}"', keys)
+            self.assertIn(f'permitlisten="127.0.0.1:{device.luciport}"', keys)
+
+    def _read_archive(self, raw: bytes) -> dict[str, bytes]:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+            return {name: self._member(archive, name) for name in archive.getnames()}
+
+    @staticmethod
+    def _member(archive: tarfile.TarFile, name: str) -> bytes:
+        handle = archive.extractfile(name)
+        assert handle is not None
+        return handle.read()
+
+    @staticmethod
+    def _write_archive(path: Path, members: dict[str, bytes]) -> None:
+        with tarfile.open(path, "w:gz") as archive:
+            for name, content in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                _ = archive.addfile(info, io.BytesIO(content))
+
+    def test_import_config_rejects_tampered_archives(self) -> None:
+        cookie = self.login()
+        token, _ = self.add_device(cookie)
+        self.assertEqual(self.enroll(token)[0], 200)
+        _, raw = self.export(cookie)
+        members = self._read_archive(raw)
+
+        # An incomplete download: tarfile stops reading at the end-of-archive
+        # marker and never reaches the gzip trailer, so a flipped trailer byte
+        # would go unnoticed - but a truncated stream cannot be unpacked.
+        result, _ = self.run_import(raw[: len(raw) // 2], name="truncated.tar.gz")
+        self.assertNotEqual(result.returncode, 0)
+
+        database = bytearray(members["state.db"])
+        database[0] ^= 0xFF
+        tampered = dict(members)
+        tampered["state.db"] = bytes(database)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tampered.tar.gz"
+            self._write_archive(path, tampered)
+            result, _ = self.run_import(path.read_bytes(), name="tampered.tar.gz")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("checksum mismatch", result.stderr)
+
+        missing = {name: data for name, data in members.items() if name != "admin-key"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing.tar.gz"
+            self._write_archive(path, missing)
+            result, _ = self.run_import(path.read_bytes(), name="missing.tar.gz")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected archive contents", result.stderr)
+
+        future = dict(members)
+        manifest = cast(dict[str, object], json.loads(members["manifest.json"]))
+        manifest["version"] = 2
+        future["manifest.json"] = json.dumps(manifest).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "future.tar.gz"
+            self._write_archive(path, future)
+            result, _ = self.run_import(path.read_bytes(), name="future.tar.gz")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported export version", result.stderr)
+
+    def test_backup_cli_reads_server_env(self) -> None:
+        cookie = self.login()
+        token, _ = self.add_device(cookie, "Cli")
+        self.assertEqual(self.enroll(token)[0], 200)
+        public_key = " ".join(self.public_key.split()[:2])
+        with tempfile.TemporaryDirectory() as directory:
+            etc_dir = Path(directory)
+            env_dir = etc_dir / "tunnelgate"
+            env_dir.mkdir()
+            _ = (env_dir / "server.env").write_text(
+                "INSTANCE=tunnelgate\n"
+                + f"DOMAIN={self.settings.domain}\n"
+                + "SSH_USER=tunnel\n"
+                + "SSH_PORT=2222\n"
+                + f'SSH_HOST_KEY="{public_key}"\n'
+                + f"SSH_HOST_KEY_FILE={self.keydir.name}/key\n"
+                + f"DATA_DIR={self.tempdir.name}\n"
+                + "PORT=8080\n"
+                + "TUNNEL_PORT_FIRST=20000\n"
+                + "TUNNEL_PORT_LAST=29999\n",
+                encoding="utf-8",
+            )
+            output = io.BytesIO()
+            with (
+                mock.patch.dict(os.environ),
+                mock.patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+            ):
+                status = backup_main(["tunnelgate"], etc_dir)
+            self.assertEqual(status, 0)
+        with tarfile.open(
+            fileobj=io.BytesIO(output.getvalue()), mode="r:gz"
+        ) as archive:
+            manifest = cast(
+                dict[str, object], json.loads(self._member(archive, "manifest.json"))
+            )
+            self.assertEqual(manifest["format"], "tunnelgate-export")
+            self.assertEqual(manifest["instance"], "tunnelgate")
+            self.assertEqual(manifest["domain"], self.settings.domain)
+            files = cast(dict[str, str], manifest["files"])
+            self.assertIn("state.db", files)
 
 
 if __name__ == "__main__":
