@@ -15,7 +15,7 @@ class Settings:
     host_key: str
     port: int
     tunnel_port_first: int = 20000
-    tunnel_port_last: int = 60000
+    tunnel_port_last: int = 29999
 
     def __post_init__(self) -> None:
         if not 1 <= self.port <= 65535:
@@ -41,5 +41,5 @@ class Settings:
             host_key=os.environ.get("SSH_HOST_KEY", "").strip(),
             port=int(os.environ.get("PORT", "8080")),
             tunnel_port_first=int(os.environ.get("TUNNEL_PORT_FIRST", "20000")),
-            tunnel_port_last=int(os.environ.get("TUNNEL_PORT_LAST", "60000")),
+            tunnel_port_last=int(os.environ.get("TUNNEL_PORT_LAST", "29999")),
         )

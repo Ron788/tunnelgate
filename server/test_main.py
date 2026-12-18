@@ -469,6 +469,10 @@ class PanelIntegration(unittest.TestCase):
             settings = Settings.from_env()
         self.assertEqual(settings.tunnel_port_first, 10000)
         self.assertEqual(settings.tunnel_port_last, 19999)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            defaults = Settings.from_env()
+        self.assertEqual(defaults.tunnel_port_first, 20000)
+        self.assertEqual(defaults.tunnel_port_last, 29999)
         with (
             mock.patch.dict(
                 os.environ,

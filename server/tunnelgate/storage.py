@@ -13,7 +13,7 @@ from typing import cast
 from .security import hash_token
 
 FIRST_PORT = 20000
-LAST_PORT = 60000
+LAST_PORT = 29999
 logger = logging.getLogger(__name__)
 
 

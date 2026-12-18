@@ -5,6 +5,10 @@
 #
 # INSTANCE selects the local installation and init service name, so several
 # tunnels to different servers can coexist. The default stays "tunnelgate".
+#
+# With a panel URL and an enrollment token the device is enrolled. Without
+# arguments an already enrolled device is updated in place (or a previously
+# saved enrollment response is completed); a fresh device requires both.
 set -eu
 
 die() {
@@ -13,7 +17,6 @@ die() {
 }
 
 [ "$(id -u)" = 0 ] || die "Run as root"
-[ "$#" = 2 ] || die "Usage: [INSTANCE=name] sh install.sh https://panel.example.com TOKEN"
 
 INSTANCE=${INSTANCE:-tunnelgate}
 case "$INSTANCE" in
@@ -25,23 +28,40 @@ CONFIG_DIR=/etc/$INSTANCE
 SERVICE_FILE=/etc/init.d/$INSTANCE
 ENROLLMENT_CACHE=$CONFIG_DIR/enrollment.json
 
-BASE_URL=$1
-TOKEN=$2
-case "$BASE_URL" in
-    https://*) ;;
-    *) die "HTTPS panel URL required" ;;
-esac
-BASE_URL=${BASE_URL%/}
-case "$BASE_URL" in
-    https://?*) ;;
-    *) die "HTTPS panel URL required" ;;
-esac
-case "$BASE_URL" in
-    *[!A-Za-z0-9._~:/-]*) die "Invalid character in panel URL" ;;
-esac
-case "$TOKEN" in
-    ''|*[!A-Za-z0-9_-]*) die "Invalid enrollment token" ;;
-esac
+usage() {
+    die "Usage: [INSTANCE=name] sh install.sh https://panel.example.com TOKEN (or no arguments to update an installed client)"
+}
+
+# Two arguments enroll the device; no arguments only update an already
+# enrolled one (or finish an enrollment whose response was saved). A fresh
+# device cannot be enrolled without a URL and token.
+if [ "$#" = 0 ]; then
+    if [ ! -e "$CONFIG_DIR/config" ] && [ ! -s "$ENROLLMENT_CACHE" ]; then
+        usage
+    fi
+    BASE_URL=
+    TOKEN=
+elif [ "$#" = 2 ]; then
+    BASE_URL=$1
+    TOKEN=$2
+    case "$BASE_URL" in
+        https://*) ;;
+        *) die "HTTPS panel URL required" ;;
+    esac
+    BASE_URL=${BASE_URL%/}
+    case "$BASE_URL" in
+        https://?*) ;;
+        *) die "HTTPS panel URL required" ;;
+    esac
+    case "$BASE_URL" in
+        *[!A-Za-z0-9._~:/-]*) die "Invalid character in panel URL" ;;
+    esac
+    case "$TOKEN" in
+        ''|*[!A-Za-z0-9_-]*) die "Invalid enrollment token" ;;
+    esac
+else
+    usage
+fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 [ -f "$SCRIPT_DIR/tunnelgate.init" ] || die "Copy the entire client directory"
