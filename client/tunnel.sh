@@ -5,6 +5,11 @@ set -eu
 CONFIG_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 . "$CONFIG_DIR/config"
 
+# procd starts services with HOME=/, while dbclient looks up the pinned
+# host key in $HOME/.ssh/known_hosts. The installer pins it under /root.
+HOME=/root
+export HOME
+
 [ -x "$SSH_BIN" ] || {
     echo "tunnelgate: SSH client not found: $SSH_BIN" >&2
     exit 1

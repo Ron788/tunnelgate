@@ -87,12 +87,56 @@ migrate_known_hosts() {
     chmod 600 /root/.ssh/known_hosts
 }
 
+# Dropbear compares known_hosts entries with the bare hostname and ignores
+# the port; the OpenSSH [host]:port spelling never matches. Keep one
+# bare-host entry and drop old bracketed or port-qualified variants.
+pin_known_hosts() {
+    pin_host=$1
+    pin_key=$2
+    mkdir -p /root/.ssh
+    chmod 700 /root/.ssh
+    KNOWN=/root/.ssh/known_hosts
+    if [ -f "$KNOWN" ]; then
+        awk -v host="$pin_host" '
+            $1 == host { next }
+            index($1, "[" host "]:") == 1 { next }
+            index($1, host ":") == 1 { next }
+            { print }
+        ' "$KNOWN" > "$KNOWN.tmp"
+    else
+        : > "$KNOWN.tmp"
+    fi
+    printf '%s\n' "$pin_host $pin_key" >> "$KNOWN.tmp"
+    chmod 600 "$KNOWN.tmp"
+    mv -f "$KNOWN.tmp" "$KNOWN"
+}
+
+# Convert an entry written by an older installer in [host]:port form.
+repair_known_hosts() {
+    [ -f "$CONFIG_DIR/config" ] || return 0
+    [ -f /root/.ssh/known_hosts ] || return 0
+    repair_host=$(sed -n 's/^SERVER_HOST=//p' "$CONFIG_DIR/config" | head -n 1)
+    repair_port=$(sed -n 's/^SERVER_PORT=//p' "$CONFIG_DIR/config" | head -n 1)
+    case "$repair_host" in
+        ''|*[!A-Za-z0-9.-]*) return 0 ;;
+    esac
+    case "$repair_port" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    repair_key=$(awk -v tag="[$repair_host]:$repair_port" \
+        '$1 == tag { $1=""; sub(/^ /, ""); print; exit }' \
+        /root/.ssh/known_hosts)
+    [ -n "$repair_key" ] || return 0
+    pin_known_hosts "$repair_host" "$repair_key"
+}
+
 if [ -e "$CONFIG_DIR/config" ]; then
     [ -s "$CONFIG_DIR/config" ] && [ -s "$CONFIG_DIR/id_ed25519" ] || \
         die "Incomplete installation in $CONFIG_DIR; remove it and retry"
     echo "Already enrolled ($INSTANCE); skipping enrollment and restarting the service."
     install_service_files
     migrate_known_hosts
+    repair_known_hosts
     [ -s /root/.ssh/known_hosts ] || \
         die "No pinned host key; remove $CONFIG_DIR and retry"
     finish_installation
@@ -203,25 +247,9 @@ fi
 
 # dbclient supports neither UserKnownHostsFile nor any other way to point it
 # at a service-specific file, so the pinned host key lives in
-# /root/.ssh/known_hosts and is shared by all local instances.
-mkdir -p /root/.ssh
-chmod 700 /root/.ssh
-KNOWN=/root/.ssh/known_hosts
-if [ "$PORT" = 22 ]; then
-    HOST_TAG=$HOST
-else
-    HOST_TAG="[$HOST]:$PORT"
-fi
-# Drop a stale entry for this host:port first: a re-enrollment after a
-# server reinstall must replace the old key instead of conflicting with it.
-if [ -f "$KNOWN" ]; then
-    awk -v pre="$HOST_TAG" '$1 != pre' "$KNOWN" > "$KNOWN.tmp"
-else
-    : > "$KNOWN.tmp"
-fi
-printf '%s\n' "$HOST_TAG $HOST_KEY" >> "$KNOWN.tmp"
-chmod 600 "$KNOWN.tmp"
-mv -f "$KNOWN.tmp" "$KNOWN"
+# /root/.ssh/known_hosts and is shared by all local instances. Its service
+# sets HOME=/root for exactly this lookup.
+pin_known_hosts "$HOST" "$HOST_KEY"
 
 install_service_files
 
