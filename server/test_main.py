@@ -258,11 +258,16 @@ class PanelIntegration(unittest.TestCase):
         )
         return token, device
 
-    def enroll(self, token: str, public_key: str | None = None) -> tuple[int, str]:
-        payload = json.dumps(
-            {"token": token, "public_key": public_key or self.public_key}
-        )
-        status, _, body = self.request("/api/enroll", "POST", payload)
+    def enroll(
+        self, token: str, public_key: str | None = None, client_version: object = None
+    ) -> tuple[int, str]:
+        payload: dict[str, object] = {
+            "token": token,
+            "public_key": public_key or self.public_key,
+        }
+        if client_version is not None:
+            payload["client_version"] = client_version
+        status, _, body = self.request("/api/enroll", "POST", json.dumps(payload))
         return status, body
 
     def export(self, cookie: str) -> tuple[dict[str, str], bytes]:
@@ -297,7 +302,7 @@ class PanelIntegration(unittest.TestCase):
     def test_login_session_and_panel_requests(self) -> None:
         status, headers, body = self.request("/")
         self.assertEqual(status, 200)
-        self.assertIn("Ключ администратора", body)
+        self.assertIn("Admin key", body)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(headers["Referrer-Policy"], "strict-origin-when-cross-origin")
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
@@ -319,7 +324,7 @@ class PanelIntegration(unittest.TestCase):
         for attribute in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/"):
             self.assertIn(attribute, self_cookie)
         cookie = self_cookie.split(";")[0]
-        self.assertIn("Добавить", self.request("/", cookie=cookie)[2])
+        self.assertIn("Add device", self.request("/", cookie=cookie)[2])
         self.assertEqual(self.request("/missing", cookie=cookie)[0], 404)
         self.assertEqual(self.request("/open/not-a-device", cookie=cookie)[0], 404)
         self.assertEqual(
@@ -335,12 +340,73 @@ class PanelIntegration(unittest.TestCase):
 
         status, _, _ = self.request("/logout", "POST", "", cookie)
         self.assertEqual(status, 303)
-        self.assertIn("Ключ администратора", self.request("/", cookie=cookie)[2])
+        self.assertIn("Admin key", self.request("/", cookie=cookie)[2])
 
         cookie = self.login()
         with self.app.store.db() as connection:
             _ = connection.execute("UPDATE sessions SET expires=0")
-        self.assertIn("Ключ администратора", self.request("/", cookie=cookie)[2])
+        self.assertIn("Admin key", self.request("/", cookie=cookie)[2])
+
+    def test_client_versions_and_ssh_generator(self) -> None:
+        cookie = self.login()
+        self.assertNotIn("SSH command generator", self.request("/", cookie=cookie)[2])
+        cases = (
+            ("A & B", "0.2.0", "0.2.0"),
+            ("Future", "1.0.0", "1.0.0"),
+            ("Invalid", "<script>", None),
+            ("Legacy", None, None),
+        )
+        for name, reported, expected in cases:
+            token, device = self.add_device(cookie, name)
+            self.assertEqual(self.enroll(token, client_version=reported)[0], 200)
+            saved = self.app.store.get_device(device.id)
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertEqual(saved.client_version, expected)
+
+        with mock.patch(
+            "server.tunnelgate.web.active_ports", return_value={20000, 20001}
+        ):
+            body = self.request("/", cookie=cookie)[2]
+        self.assertIn("Server version: 0.1.0", body)
+        self.assertIn('class="online">Online', body)
+        self.assertIn("Client at enrollment: 0.2.0</span>", body)
+        self.assertIn("Client at enrollment: 1.0.0", body)
+        self.assertEqual(body.count("major version differs"), 1)
+        self.assertEqual(body.count("Client at enrollment: Unknown"), 2)
+        self.assertIn("SSH command generator", body)
+        self.assertIn('<option value="20000">A &amp; B (20000)</option>', body)
+        self.assertIn('<option value="20002">Future (20002)</option>', body)
+        self.assertIn('id="ssh-command">ssh -p 20000 root@127.0.0.1', body)
+
+    def test_migration_preserves_legacy_device(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            key = " ".join(self.public_key.split()[:2])
+            connection = sqlite3.connect(path / "state.db")
+            try:
+                _ = connection.execute(
+                    "CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT, token TEXT, "
+                    + "expires INTEGER, pubkey TEXT, sshport INTEGER, luciport INTEGER)"
+                )
+                _ = connection.execute(
+                    "INSERT INTO devices VALUES(?,?,NULL,0,?,?,?)",
+                    ("legacy", "Legacy", key, 20000, 20001),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            store = Store(path)
+            self.assertEqual(
+                store.get_device("legacy"),
+                Device("legacy", "Legacy", None, 0, key, 20000, 20001),
+            )
+            keys = store.authorized_keys_path.read_text()
+            self.assertIn('permitlisten="127.0.0.1:20000"', keys)
+            self.assertIn('permitlisten="127.0.0.1:20001"', keys)
+            self.assertTrue(keys.endswith(key + "\n"))
+            self.assertEqual(Store(path).list_devices(), store.list_devices())
 
     def test_enrollment_luci_proxy_and_delete(self) -> None:
         cookie = self.login()
@@ -442,7 +508,7 @@ class PanelIntegration(unittest.TestCase):
             )
         status, _, body = self.request("/", host=host, cookie=luci_cookie)
         self.assertEqual(status, 502)
-        self.assertIn("недоступен", body)
+        self.assertIn("Device unavailable", body)
 
         status, _, _ = self.request(
             "/delete", "POST", urllib.parse.urlencode({"id": rid}), cookie
@@ -481,7 +547,8 @@ class PanelIntegration(unittest.TestCase):
     def test_port_allocation_includes_preexisting_devices(self) -> None:
         with self.app.store.db() as connection:
             _ = connection.execute(
-                "INSERT INTO devices VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO devices(id, name, token, expires, pubkey, sshport, luciport) "
+                + "VALUES(?,?,?,?,?,?,?)",
                 ("legacy", "Legacy", None, 0, "ssh-ed25519 TEST", 20010, 20011),
             )
         cookie = self.login()
@@ -499,8 +566,8 @@ class PanelIntegration(unittest.TestCase):
             return_value={device.sshport},
         ):
             body = self.request("/", cookie=cookie)[2]
-        self.assertIn("Недоступен", body)
-        self.assertNotIn("Подключён", body)
+        self.assertIn("Offline", body)
+        self.assertNotIn("Online", body)
 
     def test_custom_tunnel_port_range(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -687,12 +754,12 @@ class PanelIntegration(unittest.TestCase):
     def test_export_requires_admin_session(self) -> None:
         status, _, body = self.request("/export")
         self.assertEqual(status, 200)
-        self.assertIn("Ключ администратора", body)
+        self.assertIn("Admin key", body)
 
     def test_export_archive_contents(self) -> None:
         cookie = self.login()
         token, _ = self.add_device(cookie, "Exported")
-        self.assertEqual(self.enroll(token)[0], 200)
+        self.assertEqual(self.enroll(token, client_version="0.1.0")[0], 200)
         headers, raw = self.export(cookie)
         self.assertIn('filename="tunnelgate-export-', headers["Content-Disposition"])
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
@@ -730,8 +797,8 @@ class PanelIntegration(unittest.TestCase):
             connection = sqlite3.connect(path)
             try:
                 devices = cast(
-                    tuple[int],
-                    connection.execute("SELECT COUNT(*) FROM devices").fetchone(),
+                    tuple[str],
+                    connection.execute("SELECT client_version FROM devices").fetchone(),
                 )
                 sessions = cast(
                     tuple[int],
@@ -739,7 +806,7 @@ class PanelIntegration(unittest.TestCase):
                 )
             finally:
                 connection.close()
-        self.assertEqual(devices[0], 1)
+        self.assertEqual(devices, ("0.1.0",))
         # Admin and LuCI sessions are transient and stay out of the archive.
         self.assertEqual(sessions[0], 0)
 

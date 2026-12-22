@@ -11,6 +11,12 @@
 # saved enrollment response is completed); a fresh device requires both.
 set -eu
 
+VERSION=0.1.0
+if [ "$#" = 1 ] && [ "$1" = --version ]; then
+    printf 'Tunnelgate client %s\n' "$VERSION"
+    exit 0
+fi
+
 die() {
     echo "tunnelgate: $*" >&2
     exit 1
@@ -218,6 +224,7 @@ set +u
 json_init
 json_add_string token "$TOKEN"
 json_add_string public_key "$PUB"
+json_add_string client_version "$VERSION"
 if [ -s "$ENROLLMENT_CACHE" ]; then
     echo "Using the saved enrollment response."
     RESPONSE=$(cat "$ENROLLMENT_CACHE")

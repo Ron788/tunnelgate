@@ -30,6 +30,7 @@ class Device:
     pubkey: str | None
     sshport: int
     luciport: int
+    client_version: str | None = None
 
 
 def _to_device(row: sqlite3.Row) -> Device:
@@ -41,6 +42,7 @@ def _to_device(row: sqlite3.Row) -> Device:
         pubkey=cast(str | None, row["pubkey"]),
         sshport=cast(int, row["sshport"]),
         luciport=cast(int, row["luciport"]),
+        client_version=cast(str | None, row["client_version"]),
     )
 
 
@@ -113,7 +115,8 @@ class Store:
                     expires INTEGER,
                     pubkey TEXT,
                     sshport INTEGER,
-                    luciport INTEGER
+                    luciport INTEGER,
+                    client_version TEXT
                 );
                 CREATE TABLE IF NOT EXISTS sessions(
                     token TEXT PRIMARY KEY,
@@ -123,6 +126,12 @@ class Store:
                 CREATE TABLE IF NOT EXISTS allocation(port INTEGER);
                 """
             )
+            _ = connection.execute("BEGIN IMMEDIATE")
+            columns = _fetchall(connection, "PRAGMA table_info(devices)")
+            if not any(column["name"] == "client_version" for column in columns):
+                _ = connection.execute(
+                    "ALTER TABLE devices ADD COLUMN client_version TEXT"
+                )
             _ = connection.execute(
                 "DELETE FROM sessions WHERE expires <= ?", (int(time.time()),)
             )
@@ -249,7 +258,9 @@ class Store:
             luciport=port + 1,
         )
 
-    def enroll_device(self, token_hash: str, pubkey: str, now: int) -> Device | None:
+    def enroll_device(
+        self, token_hash: str, pubkey: str, now: int, client_version: str | None = None
+    ) -> Device | None:
         with self._lock:
             previous = self.authorized_keys_path.read_text(encoding="utf-8")
             rewritten = False
@@ -265,8 +276,9 @@ class Store:
                         return None
                     device = _to_device(row)
                     _ = connection.execute(
-                        "UPDATE devices SET pubkey=?, token=NULL WHERE id=?",
-                        (pubkey, device.id),
+                        "UPDATE devices SET pubkey=?, token=NULL, client_version=? "
+                        + "WHERE id=?",
+                        (pubkey, client_version, device.id),
                     )
                     self._rewrite_authorized_keys(connection)
                     rewritten = True
@@ -274,7 +286,7 @@ class Store:
                 if rewritten:
                     self._restore_authorized_keys(previous)
                 raise
-        return replace(device, pubkey=pubkey, token=None)
+        return replace(device, pubkey=pubkey, token=None, client_version=client_version)
 
     def get_device(self, device_id: str) -> Device | None:
         with self.db() as connection:

@@ -23,6 +23,7 @@ MAX_JSON_BODY = 64 * 1024
 MAX_PROXY_BODY = 16 * 1024 * 1024
 UPSTREAM_TIMEOUT = 30
 REQUEST_TIMEOUT = 30
+RELEASE_NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 logger = logging.getLogger(__name__)
 
 
@@ -179,7 +180,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             self.fail(408, "Request timeout")
         except Exception:
             logger.exception("Unhandled error while handling a request")
-            self.fail(500, "Внутренняя ошибка")
+            self.fail(500, "Internal server error")
 
     def fail(self, status: int, message: str) -> None:
         if self._headers_sent:
@@ -266,7 +267,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 f"tg_session={token}; Secure; HttpOnly; SameSite=Strict; Path=/",
             )
         time.sleep(1)
-        return self.send(403, pages.message_page("Неверный ключ"))
+        return self.send(403, pages.message_page("Invalid admin key"))
 
     def add_device(self) -> None:
         name = " ".join(self.form().get("name", "").split())[:100] or "Device"
@@ -333,8 +334,14 @@ class PanelHandler(BaseHTTPRequestHandler):
         token = data.get("token", "")
         if not isinstance(token, str):
             token = ""
+        version = data.get("client_version")
+        client_version = (
+            version
+            if isinstance(version, str) and RELEASE_NUMBER.fullmatch(version)
+            else None
+        )
         device = self.app.store.enroll_device(
-            hash_token(token), pubkey, int(time.time())
+            hash_token(token), pubkey, int(time.time()), client_version
         )
         if device is None:
             return self.send(403, "Invalid enrollment token")
@@ -362,7 +369,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             cookie = f"tg_luci={session}; Secure; HttpOnly; SameSite=Strict; Path=/"
             return self.redirect("/", cookie)
         if not self.app.store.session_valid(self.cookie("tg_luci"), rid):
-            return self.send(403, "Откройте LuCI через панель управления")
+            return self.send(403, "Open LuCI from the dashboard")
         if self.command == "POST" and self.headers.get("Origin") != (
             f"https://{rid}.luci.{self.app.settings.domain}"
         ):
@@ -401,7 +408,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             response = connection.getresponse()
             self.relay(response)
         except (OSError, http.client.HTTPException) as exc:
-            raise HttpError(502, "Устройство недоступен") from exc
+            raise HttpError(502, "Device unavailable") from exc
         finally:
             connection.close()
 

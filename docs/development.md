@@ -6,10 +6,15 @@
 
 ```sh
 python3 -m unittest discover -s server -p 'test_*.py' -v
-sh -n client/install.sh client/tunnel.sh client/tunnelgate.init \
-    deploy/install.sh deploy/push-client.sh deploy/update-server.sh
-pyright server deploy/import_config.py
+(for script in client/*.sh client/*.init deploy/*.sh; do sh -n "$script" || exit 1; done)
+basedpyright server deploy/import_config.py
 ```
+
+Версии меняются независимо: `VERSION` в `client/install.sh` и `__version__`
+в `server/tunnelgate/__init__.py`. Совпадающий `MAJOR` означает совместимость,
+в том числе для `0.x.y`. Поле `client_version` в `/api/enroll` необязательное;
+сервер сохраняет версию `MAJOR.MINOR.PATCH` или `NULL`, если поле отсутствует
+либо не распознано. Версия приложения не связана с версией формата архива.
 
 ## Структура
 
